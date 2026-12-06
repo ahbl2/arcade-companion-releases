@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Provider administration · Arcade Companion</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/admin.js"></script>
+</head>
+<body>
+<main class="provider-admin">
+<a href="/?view=settings">← Settings</a>
+<h1>Provider administration</h1>
+<p id="source-capability" class="muted"></p>
+<p id="admin-status" role="status"></p>
+<form id="admin-login" hidden>
+<label for="admin-password">Password</label>
+<input id="admin-password" type="password" autocomplete="current-password" maxlength="256" required>
+<button class="primary" type="submit">Sign in</button>
+</form>
+<section id="admin-panel" hidden aria-label="Providers">
+<div class="admin-actions">
+<button class="secondary" id="admin-logout">Sign out</button>
+</div>
+<p class="muted">Edits apply to the local registry. New HTTPS URLs are saved as disabled candidates until their adapter and destination are reviewed and allowlisted.</p>
+<form id="provider-form" hidden>
+<h2 id="provider-heading">Add provider</h2>
+<div class="admin-fields">
+<label>Name<input id="provider-name" maxlength="120" required></label>
+<label>Capability<select id="provider-capability"></select></label>
+<label>Adapter<select id="provider-adapter"></select></label>
+<label>HTTPS source URL<input id="provider-url" type="url" maxlength="2048" autocomplete="url" required></label>
+<label>Priority (lower first)<input id="provider-priority" type="number" min="1" max="1000000" required></label>
+<label>Native system IDs (comma-separated)<input id="provider-systems" maxlength="4099"></label>
+<label>Language<input id="provider-language" maxlength="84"></label>
+<label>Requests per minute<input id="provider-rate" type="number" min="1" max="60000"></label>
+<label>Source access status<select id="provider-access-status" aria-describedby="provider-access-scope"></select></label>
+<label class="admin-notes">Access evidence reference<input id="provider-access-evidence" maxlength="2000"></label>
+<label class="admin-notes">Review and access notes<input id="provider-notes" maxlength="2000"></label>
+<label class="admin-check"><input id="provider-enabled" type="checkbox"> Enabled in registry</label>
+</div>
+<div class="admin-actions">
+<button class="primary" type="submit">Save provider</button>
+<button class="secondary" id="cancel-provider" type="button">Cancel</button>
+</div>
+</form>
+<section id="maintenance-panel" aria-labelledby="maintenance-heading">
+<h2 id="maintenance-heading">Supplemental maintenance</h2>
+<p id="maintenance-status" role="status"></p>
+<form id="maintenance-form">
+<div class="admin-fields">
+<label class="admin-check"><input id="maintenance-enabled" type="checkbox"> Enable when a verified observer is available</label>
+<label>Continuous menu inactivity (seconds)<input id="maintenance-idle" type="number" min="60" max="86400" required></label>
+<label>Window start (local time, optional)<input id="maintenance-start" type="time"></label>
+<label>Window end (local time, optional)<input id="maintenance-end" type="time"></label>
+<label>Transfer limit per work unit (bytes)<input id="maintenance-transfer" type="number" min="1024" max="262144" required></label>
+</div>
+<div class="admin-actions">
+<button class="primary" type="submit">Save maintenance settings</button>
+<button class="secondary" id="maintenance-refresh" type="button">Refresh status</button>
+</div>
+</form>
+</section>
+<p id="provider-access-scope">Source access covers automation only. Each manual or cheat still needs separate rights review before copying, storing or serving it.</p>
+<div id="provider-list"></div>
+</section>
+</main>
+</body>
+</html>

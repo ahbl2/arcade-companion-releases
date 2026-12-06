@@ -1,0 +1,624 @@
+{
+  "schema": "arcade-unified-runtime-resources-v1",
+  "inventory_status": "partial_source_review",
+  "static_import_review": {
+    "method": "Recursive Python AST import-closure review from the LCD monitor and web app entrypoints, resolving local component and shared modules. The LCD closure includes the native document adapter and optional USB worker and link.",
+    "local_module_counts": {
+      "lcd": 21,
+      "web": 26
+    },
+    "all_reachable_local_modules_in_explicit_bundle_allowlist": true,
+    "non_standard_imports": {
+      "lcd": [
+        "Pillow (PIL)",
+        "PyUSB modules (usb; optional output path)"
+      ],
+      "web": []
+    },
+    "limits": "Does not discover imports constructed dynamically at runtime or prove OS package availability."
+  },
+  "purpose": "Describe known runtime resources and dependencies without claiming the selected source bundle is a complete runnable release.",
+  "source_scope": {
+    "entrypoints": [
+      {
+        "component": "lcd",
+        "path": "lcd/supervisor.py"
+      },
+      {
+        "component": "lcd",
+        "path": "lcd/monitor.py"
+      },
+      {
+        "component": "web",
+        "path": "web/app.py"
+      }
+    ],
+    "bundle_fixture": "deployment/build_release.py",
+    "pi_compatibility_verified": false,
+    "runtime_install_verified": false,
+    "completeness": "Not yet validated against a Raspberry Pi installation or a full dynamic file-access trace.",
+    "runtime_acceptance_verified": false,
+    "source_archive_runnable_claim": false
+  },
+  "bundled_resources": [
+    {
+      "path": "lcd/validate_lcd.py",
+      "status": "model_scoped_hardware_validation_tool",
+      "evidence": "See lcd/PI_LCD_VALIDATION.md for supported hardware and transport provenance."
+    },
+    {
+      "path": "lcd/usb_output.py",
+      "status": "offline_verified_continuous_pi_acceptance_pending",
+      "evidence": "Explicit USB mode mirrors PNG frames through a guarded LY worker and reports separate USB status."
+    },
+    {
+      "path": "lcd/panel_geometry.json",
+      "purpose": "LCD panel geometry read by the renderer.",
+      "status": "included_and_directly_referenced"
+    },
+    {
+      "path": "web/static/",
+      "purpose": "Web application HTML, JavaScript, and CSS served by the local app.",
+      "status": "included_and_directly_referenced"
+    },
+    {
+      "path": "web/config/document-providers-v1.json",
+      "purpose": "Read-only provider registry migration seed. Mutable provider settings and migration markers live in the private queue database.",
+      "status": "included_migration_source",
+      "source": "web/document_providers.py:SEED, ProviderRegistry.initialize"
+    }
+  ],
+  "external_runtime_resources": [
+    {
+      "id": "lcd-control-catalog",
+      "component": "lcd",
+      "kind": "private_local_database",
+      "default_path": "lcd/controls.sqlite",
+      "required": true,
+      "reason": "Startup opens SQLite and initializes the foundation schema, which does not create descriptor_capture. Verified guidance and mapping depend on provisioned matching active game and descriptor_capture rows. Verified mapping also requires matching verified calibration rows. Provisioning remains unknown.",
+      "status": "source_reference_verified_presence_and_provisioning_unverified",
+      "must_not_bundle": true,
+      "source": "lcd/monitor.py:main; lcd/foundation.py:SCHEMA, connect; lcd/verified_guidance.py:guidance; lcd/runtime_mapping.py:resolve"
+    },
+    {
+      "id": "web-control-catalog",
+      "component": "web",
+      "default_path": "lcd/controls.sqlite",
+      "required": true,
+      "reason": "Opened in SQLite read-only mode for catalog startup, including startup before native projection.",
+      "status": "source_default_verified_native_production_input_unverified",
+      "must_not_bundle": true,
+      "override": "--database PATH",
+      "source": "web/app.py:catalog_for_args; web/catalog.py:Catalog"
+    },
+    {
+      "id": "web-private-state",
+      "component": "web",
+      "default_path": "web/.state",
+      "override": "--state-dir PATH",
+      "required": true,
+      "reason": "Stores catalog identity key and provider/document-maintenance state; production path must be selected on persistent local Pi storage.",
+      "status": "path_contract_verified_production_location_unselected",
+      "must_not_bundle": true,
+      "permissions": "Default: service-owned directory mode 0700 and files mode 0600. Trusted share: service-owned directory mode 0755 and files mode 0644 as presented by exFAT.",
+      "trusted_share": {
+        "arguments": "--state-dir PATH --trusted-share MOUNTPOINT SOURCE (identical for app.py and document_providers.py)",
+        "mount": "Existing writable local Linux exFAT mount. Match mount ID, device, exact mountpoint and /dev source. State is a precreated directory below it.",
+        "warning": "SMB guests mapped to root can read or modify shared state. This is not a security boundary against LAN users. Keep credentials and tokens outside the share.",
+        "restrictions": "Loopback by default. The separate opt-in LAN library excludes provider admin, which remains explicit and authenticated on loopback. Maintenance, acquisition, mock launch and imported provider snapshots are disabled in this mode."
+      },
+      "files": {
+        "catalog.key": "32-byte catalog identity key, published by no-clobber hard link in private mode (0600) and same-directory replacement on trusted share (0644)",
+        "catalog.key.lock": "Stable advisory key and mode initialization lock",
+        "document-queue.sqlite": "Created with mode 0600 in private mode. Holds provider preferences, migration markers, queue jobs and receipts.",
+        "document-queue.sqlite.lock": "Sibling advisory lock for exclusive queue operations",
+        "document-queue.sqlite.db-lock": "Trusted-share connection and integrity-check lock",
+        "trusted-share-v1": "Trusted-share mode and catalog key SHA-256 checksum",
+        "trusted-queue-v1": "Matches the token committed with the trusted-share jobs and provider schemas",
+        "trusted-queue-pending-v1": "Temporary trusted-share queue bootstrap intent, removed after the matching final marker is durable"
+      },
+      "upgrade_policy": "Preserve state on persistent local storage outside the replaceable checkout. Stop all state users before cold backup and keep both trusted-share markers with the key and queue.",
+      "filesystem_requirements": [
+        "SQLite transactions",
+        "advisory locks",
+        "same-directory atomic replacement with file and directory fsync",
+        "trusted-share SQLite DELETE journaling, EXTRA synchronization and startup integrity check"
+      ],
+      "source": "web/persistent_state.py:State; web/document_manager.py:DocumentQueue; web/document_providers.py:ProviderRegistry"
+    },
+    {
+      "id": "application-update-status",
+      "component": "web",
+      "kind": "optional_local_read_only_status",
+      "path": "/run/arcade-unified-updates/status.json",
+      "reason": "The local root installer publishes sanitized verification and trial status for the unprivileged listener. Staging receipts expire on reboot. The running release and its bundled notes remain available.",
+      "status": "manual_fixture_verified_remote_activation_disabled",
+      "must_not_bundle": true,
+      "source": "deployment/pi_service.py:update_view; web/app.py:Handler.do_GET"
+    },
+    {
+      "id": "recalbox-native-library",
+      "component": "web",
+      "kind": "mounted_native_catalog_and_media",
+      "configured_by": "See web-native-snapshot-inputs for metadata and root mappings.",
+      "required": "for native-authoritative production mode",
+      "reason": "Recalbox remains authoritative for membership, metadata, artwork, manuals, Tips & Tricks and other native assets.",
+      "status": "architecture_and_source_contract_verified_installed_paths_and_snapshot_freshness_unverified",
+      "must_not_bundle": true,
+      "source": "web/native_library.py:reconcile; web/shared_media.py:SharedMedia; web/native_documents.py:NativeDocuments"
+    },
+    {
+      "id": "lcd-artwork-and-command-data",
+      "component": "lcd",
+      "paths": [
+        "lcd/media/",
+        "lcd/media/command.dat"
+      ],
+      "required": false,
+      "reason": "Browse artwork looks for local game art, native event ImagePath/BoxPath under the two native ROM roots, local system art, then local default.png. Eligible move guides use local SHA-256-pinned command.dat.",
+      "status": "source_references_verified_asset_inventory_incomplete",
+      "must_not_bundle": true,
+      "source": "lcd/browse_render.py:select_art, safe_image; lcd/service.py; lcd/content_policy.py:SOURCE, SOURCE_SHA",
+      "local_artwork": [
+        "lcd/media/games/<system>/<rom-stem>.{png,jpg,webp}",
+        "lcd/media/systems/<system>.{png,jpg,webp}",
+        "lcd/media/default.png"
+      ]
+    },
+    {
+      "id": "recalbox-event-broker",
+      "component": "lcd",
+      "endpoint": "127.0.0.1",
+      "topic": "Recalbox/EmulationStation/Event",
+      "client": "mosquitto_sub",
+      "required": true,
+      "reason": "The monitor subscribes to native EmulationStation events through the local broker.",
+      "status": "source_reference_verified_installed_broker_and_executable_unverified",
+      "must_not_bundle": true,
+      "source": "lcd/monitor.py:run"
+    },
+    {
+      "id": "lcd-event-state-file",
+      "component": "lcd",
+      "path": "/tmp/es_state.inf",
+      "required": true,
+      "reason": "The monitor reads Recalbox's event state file to reconcile current game and browse state.",
+      "status": "source_default_verified_file_lifecycle_and_freshness_unverified",
+      "must_not_bundle": true,
+      "source": "lcd/monitor.py:snapshot, reconcile"
+    },
+    {
+      "id": "web-enrichment-evidence-and-command-index",
+      "component": "web",
+      "paths": [
+        "lcd/evidence/profile-remap-proposals-b69.json",
+        "lcd/evidence/live-rotation-b156.json",
+        "lcd/evidence/live-umk3-b157.json",
+        "lcd/research/MAME_SupportFiles/command.dat/command.dat",
+        "lcd/previews/"
+      ],
+      "required": "only when explicitly selected with --archive-evidence, with mandatory proposals and conditional pilot receipts",
+      "reason": "web/app.py defaults to no archived evidence. The archive is opt-in and omitted from the bundle.",
+      "status": "optional_source_reads_verified_assets_omitted_from_bundle",
+      "must_not_bundle": true,
+      "source": "web/app.py:catalog_for_args; web/catalog.py:Catalog.apply_archive",
+      "archive_relative": [
+        "profile-remap-proposals-b69.json",
+        "live-rotation-b156.json",
+        "live-umk3-b157.json"
+      ],
+      "archive_parent_relative": [
+        "research/MAME_SupportFiles/command.dat/command.dat",
+        "previews/optimized-<game>.png",
+        "previews/<game>-moves-b154.png"
+      ],
+      "path_requirements": {
+        "profile-remap-proposals-b69.json": "Mandatory on opt-in. Catalog pins it to a hard-coded SHA-256 digest and fails startup on read, integrity or JSON parsing errors.",
+        "live-rotation-b156.json": "Required for the exact FBNeo mk3 ZIP target. A missing receipt fails the catalog read at startup. Enrichment requires the receipt game state to bind exactly to rungame, fbneo and the target path.",
+        "live-umk3-b157.json": "Required for the exact FBNeo umk3 ZIP target. A missing receipt fails the catalog read at startup. Enrichment requires the receipt game state to bind exactly to rungame, fbneo and the target path.",
+        "research/MAME_SupportFiles/command.dat/command.dat": "Missing or unreadable data degrades to no move pages.",
+        "previews/optimized-<game>.png": "Optional pilot artwork preview. Skipped when missing.",
+        "previews/<game>-moves-b154.png": "Optional pilot guide preview. Skipped when missing."
+      }
+    },
+    {
+      "id": "web-artwork-and-manual-storage",
+      "component": "web",
+      "paths": [
+        "web/media/",
+        "web/manual-store/"
+      ],
+      "required": false,
+      "reason": "Optional local enrichment artwork and user-reviewed supplemental manual files; Recalbox-native assets remain authoritative and rights checks still apply.",
+      "status": "default_roots_verified_contents_and_rights_unverified",
+      "must_not_bundle": true,
+      "source": "web/app.py:catalog_for_args, main; web/catalog.py:media_entry; web/manuals.py:ManualStore",
+      "inputs": {
+        "--media PATH": {
+          "default": "web/media",
+          "relative_paths": [
+            "credits.json",
+            "<game-id>.{png,jpg,webp}"
+          ],
+          "condition": "Local media option is ignored when native fixture or shared index is selected."
+        },
+        "--manual-store PATH": {
+          "default": "web/manual-store",
+          "relative_paths": [
+            "index.json",
+            "<sha256>.pdf"
+          ],
+          "condition": "Indexed, item-approved PDFs for matching games."
+        }
+      }
+    },
+    {
+      "id": "web-native-snapshot-inputs",
+      "component": "web",
+      "required": "for corresponding native authoritative projection or shared media modes",
+      "reason": "Pinned modes require reviewed fixture or index inputs. The installed LAN startup mode reads saved gamelists from exact active catalog scopes and caches only matched metadata and references.",
+      "status": "source_contract_verified_production_inputs_unverified",
+      "must_not_bundle": true,
+      "source": "web/app.py:main, local_key; web/native_library.py:reconcile, read_user_data; web/shared_media.py:SharedMedia._load, catalog_digest, open_media; web/native_documents.py:read_approvals",
+      "cli": {
+        "installed_gamelists": "--installed-gamelists (authorized quiet-menu trusted-share LAN startup)",
+        "installed_artwork_audit": "python3 -B web/installed_media_audit.py --database PATH --state-dir PATH [--select SYSTEM EXACT_TITLE]",
+        "native_base": [
+          "--native-fixture PATH",
+          "--native-sha256 SHA256"
+        ],
+        "native_delta": "--native-delta MANIFEST SHA256",
+        "native_refresh": "--native-refresh DESCRIPTOR",
+        "shared_index": [
+          "--shared-index PATH",
+          "--shared-sha256 SHA256"
+        ],
+        "shared_root": "--shared-root CABINET_SYSTEM_DIR LOCAL_SYSTEM_DIR",
+        "document_approvals": "--native-document-approvals JSON SHA256"
+      },
+      "contract": {
+        "required_pairs": [
+          "native_base",
+          "shared_index"
+        ],
+        "mutually_exclusive": [
+          "native_base",
+          "shared_index"
+        ],
+        "deltas": "Repeatable only with a pinned native base. Apply base first, then deltas in CLI order. Deltas require v2 and each parent SHA-256 must match the preceding generation.",
+        "native_refresh": "Optional operator-owned descriptor applied at web startup if present and when the web PID receives SIGHUP. Pins an exports-only v2 delta against the configured startup generation, and optionally replacement document approvals. Requires the same export scopes and scoped XML game identities. A rejected attempt retains the active view.",
+        "shared_index_binding": "A standalone index must bind to the loaded catalog digest, which covers game IDs derived from catalog.key and their target systems, paths and titles. The --shared-sha256 pin verifies index bytes. Catalog binding is checked separately.",
+        "shared_roots": "Repeatable with either pinned metadata mode. Map each unique cabinet system scope to an absolute local system directory other than /, with no parent traversal.",
+        "document_approvals": "Optional pinned item approvals require either pinned metadata mode."
+      },
+      "transitive_reads": {
+        "native_exports": "Manifest-declared sibling gamelist XML exports are SHA-256 pinned relative to the base or delta that declares them. For a repeated export with the same system, scope and SHA-256, reconcile reuses the cached parsed export and does not reopen the delta sibling XML.",
+        "refresh_files": "The local descriptor, pinned sibling delta, pinned export XML and optional pinned sibling approvals are supplied outside the bundle. Refresh checks every declared export, including unchanged pins. Existing native files are served from mapped roots.",
+        "native_userdata": "Optional v2 userData descriptor reads pinned sibling JSON in companion-user-data-v1 format. Omission in a delta retains prior data and null clears it.",
+        "shared_media": "Native fixture supplies its own metadata. Standalone shared index contains projected metadata. Both modes resolve referenced artwork/documents using explicitly mapped local roots. The reader requires every path component from / through the media file to be nonsymlinked and the opened media file to be regular with link count 1. Support on actual mounts remains unverified."
+      }
+    },
+    {
+      "id": "lcd-output-and-health-files",
+      "component": "lcd",
+      "defaults": [
+        "lcd/previews/current.png",
+        "lcd/supervisor.lock"
+      ],
+      "required": true,
+      "reason": "PNG output and the supervisor lock use local paths. Optional heartbeat is written only with --health-path.",
+      "status": "source_default_verified_production_paths_unselected",
+      "must_not_bundle": true,
+      "source": "lcd/supervisor.py:main, run; lcd/transport.py; lcd/runtime_health.py:Heartbeat",
+      "writes": {
+        "png": "Creates the parent if needed and atomically replaces the PNG using a sibling temporary file.",
+        "lock": "Supervisor opens lcd/supervisor.lock and takes a nonblocking exclusive advisory lock.",
+        "heartbeat": "Atomically replaces JSON in an existing private parent directory, at most once every five seconds. Reads /proc/sys/kernel/random/boot_id and the monitor PID stat for identity."
+      }
+    },
+    {
+      "id": "lcd-process-identity",
+      "component": "lcd",
+      "required": "Conditional during launch reconciliation, mapping and guide selection",
+      "paths": [
+        "/proc/<pid>/comm",
+        "/proc/<pid>/cmdline",
+        "/proc/<pid>/stat",
+        "/proc/<pid>/exe"
+      ],
+      "reason": "Match an exact RetroArch launch. Guide selection additionally checks process start ticks and executable link.",
+      "source": "lcd/runtime_evidence.py:find, process_generation, start_ticks; lcd/monitor.py:reconcile",
+      "status": "source_reviewed_deployment_unverified",
+      "must_not_bundle": true
+    },
+    {
+      "id": "lcd-native-roms-and-documents",
+      "component": "lcd",
+      "required": "Conditional on native game identity",
+      "roots": [
+        "/recalbox/share/roms/",
+        "/recalbox/share_init/roms/"
+      ],
+      "relative_to_root": [
+        "<system>/gamelist.xml",
+        "<system>/media/manuals/",
+        "<system>/media/maps/",
+        "<system>/media/tipsandtricks/"
+      ],
+      "fields": {
+        "manual": "manuals",
+        "maps": "maps",
+        "tips": "tipsandtricks"
+      },
+      "reason": "Exact game lookup and validation of referenced local media paths. The LCD presents the native route without reading document bodies. Screensaver rendering uses exact game metadata and local raster marquee, image or thumbnail references.",
+      "source": "lcd/events.py; lcd/gameplay_render.py; lcd/native_documents.py:NativeDocumentLookup",
+      "status": "source_reviewed_deployment_unverified",
+      "must_not_bundle": true
+    },
+    {
+      "id": "lcd-native-mapping",
+      "component": "lcd",
+      "required": "Conditional on exact supported FBNeo mapping or direction identities",
+      "hash_inputs": [
+        "Exact game ROM",
+        "/usr/lib/libretro/fbneo_libretro.so",
+        "/recalbox/share/system/.config/retroarch/config/remaps/common/common.rmp",
+        "/recalbox/share/system/.config/retroarch/config/remaps/FinalBurn Neo/{mk3,umk3}.rmp"
+      ],
+      "config_layers": [
+        "/recalbox/share/system/configs/retroarch/retroarchcustom.cfg",
+        "/recalbox/share/system/configs/retroarch/retroarchcustom.cfg.overrides.cfg"
+      ],
+      "absence_checks": [
+        "When automatic overrides are enabled, check FinalBurn Neo.cfg, fbneo.cfg and <game>.cfg under /recalbox/share/system/.config/retroarch/config/FinalBurn Neo/.",
+        "Check <ROM filename>.retroarch.cfg and .retroarch.cfg in every ROM ancestor from its parent through /. Reject ambiguous paths."
+      ],
+      "calibrated_devices": [
+        "First player joystick",
+        "Second player joystick"
+      ],
+      "device_check": "Resolve the supported device paths in player order and match verified calibration rows.",
+      "source": "lcd/runtime_mapping.py:resolve, overrides_clear, rom_overrides_clear, DEVICES; lcd/config_evidence.py:inspect; lcd/verified_guidance.py:sha",
+      "status": "source_reviewed_deployment_unverified",
+      "must_not_bundle": true
+    },
+    {
+      "id": "lcd-pinned-mapping-and-direction-evidence",
+      "component": "lcd",
+      "required": "Conditional on exact supported game and mapping or direction evidence",
+      "paths": [
+        "lcd/evidence/staged-remap-manifest-b82.json",
+        "lcd/evidence/profile-remap-proposals-b69.json",
+        "lcd/evidence/production-remap-b152.json",
+        "lcd/evidence/controller-jamma-probes-b69.json",
+        "lcd/evidence/pacman-behavior-b96.json",
+        "lcd/evidence/pacman-transitions-b97.json",
+        "lcd/evidence/mspacman-behavior-b99.json",
+        "lcd/evidence/mspacman-transitions-b100.json",
+        "lcd/evidence/dkong-behavior-b100.json",
+        "lcd/evidence/frogger-behavior-b100.json"
+      ],
+      "source": "lcd/runtime_mapping.py:EVIDENCE_HASHES; lcd/direction_evidence.py:IDENTITIES; lcd/verified_guidance.py",
+      "status": "source_reviewed_deployment_unverified",
+      "must_not_bundle": true
+    },
+    {
+      "id": "web-cheat-inputs",
+      "component": "web",
+      "required": false,
+      "cli": [
+        "--cheat-fixture JSON SHA256",
+        "--cheat-snapshots JSON SHA256"
+      ],
+      "reason": "Pinned runtime evidence is required for optional imported snapshot metadata. --cheat-snapshots is rejected unless --cheat-fixture is supplied with it, even when the provider is approved. ZIP snapshot use also requires a matching enabled, access-approved cheat provider in private provider state and a compatible runtime profile. Provider snapshots reference SHA-256-pinned sibling ZIP files and pinned members. Pinned CLI inputs alone may yield no imported entries.",
+      "source": "web/app.py:main; web/cheats.py:load_inventory; web/imported_cheats.py:import_candidates, read_snapshot",
+      "status": "source_reviewed_deployment_unverified",
+      "must_not_bundle": true
+    },
+    {
+      "id": "web-captured-archive-reviews",
+      "component": "web",
+      "required": false,
+      "cli": [
+        "--archive-review GAME_ID PROVIDER_ID JSON SHA256",
+        "--archive-search-review GAME_ID PROVIDER_ID REQUEST_URL JSON SHA256"
+      ],
+      "reason": "Separate offline modes read pinned captured JSON against an existing reconciled private queue. Search review also checks the captured URL against the prepared query.",
+      "source": "web/app.py:main; web/document_manager.py:DocumentQueue.review_archive, DocumentQueue.review_archive_search",
+      "status": "source_reviewed_deployment_unverified",
+      "must_not_bundle": true
+    }
+  ],
+  "dependencies": [
+    {
+      "name": "Python 3",
+      "kind": "interpreter",
+      "component": "lcd_and_web",
+      "required": true,
+      "version": "not_pinned_or_pi_verified",
+      "status": "entrypoint_imports_verified_runtime_version_unknown",
+      "source_api_minimum": "3.11",
+      "evidence": "lcd/verified_guidance.py:sha uses hashlib.file_digest, introduced in Python 3.11."
+    },
+    {
+      "name": "Pillow",
+      "kind": "python_package",
+      "component": "lcd",
+      "required": true,
+      "evidence": "lcd/browse_render.py:font and lcd/foundation.py use ImageFont.load_default(size=...).",
+      "version": "not_pinned",
+      "status": "import_verified_version_and_arm64_build_unverified",
+      "source_api_minimum": "10.1.0 for the sized default-font fallback",
+      "source_api_minimum_reference": "https://pillow.readthedocs.io/en/stable/releasenotes/10.1.0.html"
+    },
+    {
+      "name": "mosquitto_sub",
+      "kind": "system_executable",
+      "component": "lcd",
+      "required": true,
+      "evidence": "lcd/monitor.py starts mosquitto_sub against the loopback Recalbox event broker.",
+      "version": "unknown",
+      "status": "source_verified_pi_package_and_runtime_unverified"
+    },
+    {
+      "name": "PyUSB",
+      "kind": "python_package",
+      "component": "lcd",
+      "required": false,
+      "policy": "Required for the optional one-frame diagnostic and explicit --output usb --allow-usb mode.",
+      "evidence": "lcd/usb_link.py imports usb modules only when constructing the native backend.",
+      "version": "1.2.1 in the reviewed staging contract",
+      "status": "optional_usb_dependency"
+    },
+    {
+      "name": "libusb-1.0",
+      "kind": "system_library",
+      "component": "lcd",
+      "required": false,
+      "policy": "Both USB modes use Recalbox's existing native libusb. No OS installation is required.",
+      "evidence": "lcd/usb_link.py searches for the native libusb shared library for optional PyUSB use.",
+      "version": "unknown",
+      "status": "optional_usb_dependency"
+    },
+    {
+      "name": "DejaVu Sans font",
+      "kind": "system_font",
+      "component": "lcd",
+      "required": false,
+      "evidence": "LCD renderers try DejaVu Sans paths and fall back to Pillow's default font.",
+      "version": "unknown",
+      "status": "optional_source_reference_not_pi_verified"
+    },
+    {
+      "name": "Python standard library",
+      "kind": "runtime_library",
+      "component": "web",
+      "required": true,
+      "evidence": "Reviewed web app entrypoint and imported runtime modules use standard-library imports.",
+      "version": "provided_by_python",
+      "status": "source_review_only_not_install_verified"
+    },
+    {
+      "name": "sqlite3 + SQLite engine",
+      "kind": "stdlib_binding_and_native_engine",
+      "component": "lcd_and_web",
+      "required": true,
+      "version": "unknown",
+      "source_api_minimum": "SQLite 3.24.0 for provider registry UPSERT initialization",
+      "evidence": "lcd/foundation.py:connect; web/catalog.py:Catalog; web/document_manager.py:DocumentQueue.database; web/document_providers.py:ProviderRegistry.initialize (INSERT ... ON CONFLICT ... DO NOTHING)",
+      "status": "source_reviewed_build_and_install_unverified"
+    }
+  ],
+  "explicitly_out_of_scope": [
+    "Raspberry Pi OS package resolution and exact pinned versions",
+    "Service account, startup units, and production mount paths",
+    "Complete native catalog export/import freshness guarantees",
+    "Private database, provider registry state, game ROMs, Recalbox media, and evidence archives",
+    "USB output, LCD physical transport, and physical hardware acceptance",
+    "Any claim that this manifest certifies the bundle as runnable"
+  ],
+  "historical_pi_observations": {
+    "status": "historical_observation_current_installation_unknown"
+  },
+  "service_contracts": {
+    "status": "source_reviewed_service_configuration_and_runtime_unverified",
+    "independent_supervision": true,
+    "bundled_service_unit": false,
+    "service_unit_authorized": false,
+    "bundled_startup_hook": false,
+    "startup_registration_authorized": false,
+    "lcd": {
+      "source": "lcd/supervisor.py:main, run; lcd/monitor.py:main",
+      "supervisor_cli": [
+        "--output {png,usb}",
+        "--allow-usb",
+        "--png-path PATH",
+        "--health-path PATH",
+        "--usb-keepalive SECONDS",
+        "--theme-root PATH",
+        "--theme-cache PATH",
+        "--all-games-art PATH",
+        "--menu-context PATH",
+        "--trace-native",
+        "--trace-native-path PATH"
+      ],
+      "monitor_extra_cli": [
+        "--guide-stdin",
+        "--guide-web PORT"
+      ],
+      "defaults": {
+        "output": "png",
+        "allow_usb": false,
+        "png_path": "lcd/previews/current.png",
+        "health_path": null,
+        "usb_keepalive_seconds": 1,
+        "theme_root": null,
+        "theme_cache": null,
+        "all_games_art": null,
+        "trace_native": false,
+        "guide_stdin": false,
+        "guide_web": null
+      },
+      "contract": "Foreground supervisor launches and retries the monitor independently of web. USB mode requires --allow-usb and maintains a PNG mirror. USB resends the latest frame every 1 second by default (configurable 0.5–2 seconds). Optional heartbeat reports USB status independently of PNG health. ES ThemeSet selects the installed theme at startup unless --theme-root is supplied. Recalbox-next artwork uses native system IDs, ThemeRegionName and scoped virtual IDs. The optional All Games raster resolves beneath lcd/media. Favorites refreshes saved native gamelist flags and uses existing favorite artwork. The opt-in native transition trace emits at most 128 records per monitor process to stderr. An optional staged theme cache is verified against installed SVG bytes. A local rsvg-convert can render scoped static SVG when available. Cached PNG and text fallbacks require no SVG renderer. Direct monitor guide web is loopback only on ports 1024 through 65535. Supervisor requires distinct PNG, lock and heartbeat paths.",
+      "output_resource": "lcd-output-and-health-files"
+    },
+    "web": {
+      "source": "web/app.py:main, Server, private_state_dir",
+      "bind_default": "127.0.0.1:8765",
+      "cli": [
+        "--port PORT",
+        "--lan-address PRIVATE_IPV4",
+        "--database PATH",
+        "--state-dir PATH",
+        "--trusted-share MOUNTPOINT SOURCE",
+        "--media PATH",
+        "--manual-store PATH",
+        "--archive-evidence PATH",
+        "--local-provider-admin",
+        "--allow-weak-admin-password",
+        "--mock-launch",
+        "--manual-audit",
+        "--document-inventory",
+        "--document-planned-bytes BYTES",
+        "--document-queue {sync,status}"
+      ],
+      "additional_cli_resources": [
+        "web-native-snapshot-inputs",
+        "web-cheat-inputs",
+        "web-captured-archive-reviews"
+      ],
+      "state_resource": "web-private-state",
+      "admin_environment": {
+        "ARCADE_ADMIN_PASSWORD_HASH": "Used only with --local-provider-admin. Weak credentials require the separate --allow-weak-admin-password opt-in."
+      },
+      "contract": "Loopback is the default. LAN mode binds one explicit assigned RFC1918 IPv4 address, requires the numeric Host, checks Origin and serves a read-only library without admin, queue commands, launch or refresh. Queue sync requires native fixture mode. Queue commands exclude manual audit and mock launch. Inventory and nonzero planned bytes require manual audit, and planned bytes must be nonnegative. Mock launch uses a fake adapter. Idle-only maintenance belongs within web supervision."
+    }
+  },
+  "asset_license_boundaries": {
+    "status": "source_reviewed_asset_rights_and_native_coverage_unverified",
+    "artwork": {
+      "source": "web/catalog.py:media_entry; web/shared_media.py:SharedMedia; lcd/browse_render.py:select_art",
+      "policy": "Web local raster assets require credits.json attribution. Native web artwork carries Recalbox gamelist export attribution. Attribution alone does not establish redistribution rights."
+    },
+    "manuals": {
+      "source": "web/manuals.py:ManualStore; web/native_documents.py:NativeDocuments",
+      "policy": "Native references take priority. Serving and local supplemental storage depend on applicable item-level approvals and evidence for edition, rights and readability."
+    },
+    "imported_cheats": {
+      "source": "web/imported_cheats.py:project_entry",
+      "policy": "Require item-level rights evidence and storage/display authorization for matching imported entries. No cheat activation."
+    },
+    "command_data": {
+      "source": "lcd/command_index.py; lcd/content_policy.py:SOURCE; web/catalog.py:Catalog.apply_archive",
+      "local_only": true,
+      "bundled": false
+    },
+    "transport_notice": {
+      "path": "lcd/LICENSE-TRANSPORT-GPL3.txt",
+      "source": "lcd/transport.py",
+      "license": "GPL-3.0-or-later",
+      "scope": "transport module only"
+    },
+    "project_license_assertion": null
+  }
+}

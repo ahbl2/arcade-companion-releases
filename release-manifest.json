@@ -1,0 +1,329 @@
+{
+  "components": {
+    "lcd": {
+      "entrypoints": [
+        "lcd/monitor.py",
+        "lcd/supervisor.py"
+      ]
+    },
+    "web": {
+      "entrypoints": [
+        "web/app.py"
+      ]
+    }
+  },
+  "files": {
+    "deployment/APPLICATION_RELEASE_NOTES.txt": {
+      "sha256": "b7f6fe47adc5fd623c968da0501d73935e838de11ef55d447938e55528b3835c",
+      "size": 605
+    },
+    "deployment/PI_STATE_ACCEPTANCE.md": {
+      "sha256": "9c69f35689da9b44936a10ecb2b35596c6d5c0e2fb38dc6b9dfbd91b31619159",
+      "size": 452
+    },
+    "deployment/README.md": {
+      "sha256": "55169334ac6d8ea6c77a083a8fe7a0c100494b3e43fdbfb52abdd2e0dcabdab2",
+      "size": 2239
+    },
+    "deployment/runtime-resources-v1.json": {
+      "sha256": "09c7a2c9a344f5deeb2769188bcb53db9e3bdb148e24958ae4de1548a6105212",
+      "size": 32640
+    },
+    "docs/MIGRATION_BASELINE.md": {
+      "sha256": "1c15817e14f817753be3f3d54774fee63886050f3c684228f345ea48d1488f65",
+      "size": 538
+    },
+    "lcd/DEPLOYMENT.md": {
+      "sha256": "081af357ed96c09454ee664b207aa54b0a7b615aeb8bac4e24bd7d0dedd729d6",
+      "size": 2204
+    },
+    "lcd/LICENSE-TRANSPORT-GPL3.txt": {
+      "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+      "size": 35149
+    },
+    "lcd/PI_LCD_VALIDATION.md": {
+      "sha256": "cd0509ccfe2c1665ecaed12680411499c9705319f394fffcb6b080c7a7f82f4c",
+      "size": 522
+    },
+    "lcd/browse_render.py": {
+      "sha256": "3db169db1a73b53b53307832abfb28022370452ed734b9a3efbb3f243b7875af",
+      "size": 19633
+    },
+    "lcd/build_theme_cache.py": {
+      "sha256": "0122fcd4fb91bab7d403c1c5550858c75cf859483c48526102fb97ef576bc663",
+      "size": 5328
+    },
+    "lcd/command_index.py": {
+      "sha256": "b5ee2a92135c29cdc49a86bc02bd29181fbf25f47d87c64268034b6609d1ab5a",
+      "size": 1610
+    },
+    "lcd/companion_picker.py": {
+      "sha256": "3f547af1c4635114772f51b7c5f36f2eb347294b1887854e43e9ba6248419a0b",
+      "size": 8059
+    },
+    "lcd/config_evidence.py": {
+      "sha256": "875ffbc9a4813808b9949862ecf033e638560a2044b59cce5288d5f0d30c070e",
+      "size": 1536
+    },
+    "lcd/content_policy.py": {
+      "sha256": "e3c2dc528c39d17a15258852f1d85009810d540b2c66c2c6f9820614743b03ba",
+      "size": 7458
+    },
+    "lcd/direction_evidence.py": {
+      "sha256": "b1897af8d3c4525c700596b5934467fa6f73bc71bde8bc06262760fc11d00d04",
+      "size": 3255
+    },
+    "lcd/direction_policy.py": {
+      "sha256": "8f82cf321ea4bc62d8e9bf9d868aa8385bd379b8eca54e42f72e07b3b0ac08a3",
+      "size": 1098
+    },
+    "lcd/display_attachment.py": {
+      "sha256": "73befb38e1e92040254b4f3771fbd169bbd82447d13e247189c0e3ec7ec77ffc",
+      "size": 3004
+    },
+    "lcd/events.py": {
+      "sha256": "fa85f78b8c145296beb432860af520c8ea030c663d26f9ceef0321652995b414",
+      "size": 3144
+    },
+    "lcd/foundation.py": {
+      "sha256": "d30c7b5383ea32d03ddd2950e145a6105f0ac9f7e7db570e1df696df5af52c32",
+      "size": 5333
+    },
+    "lcd/gameplay_render.py": {
+      "sha256": "7ca991fd6fa5a0d93552c17a763f85828043369cf9a2829d9352dca95c0f7e1c",
+      "size": 12712
+    },
+    "lcd/layout_policy.py": {
+      "sha256": "20a8be10b7ee071f4c9dcee5bb20c72eb715d80a188837b923ae36d6ec65ffc9",
+      "size": 850
+    },
+    "lcd/menu_context.py": {
+      "sha256": "9883a20fd7f10fe174cb6ead08a5029a8065a54706a9e3c6c344304f03929a2a",
+      "size": 3465
+    },
+    "lcd/monitor.py": {
+      "sha256": "354ec55902168e098a41681e1bc680d3e499f413d48d68b1eda80ccceff75daa",
+      "size": 32984
+    },
+    "lcd/native_documents.py": {
+      "sha256": "3d8f6273b78f15cfc511b91fd90baa614db934c54d7ae20d82a0a4be98716acc",
+      "size": 13273
+    },
+    "lcd/native_theme.py": {
+      "sha256": "37d4e95465350e96a3a40b7c002791b805cfd3f4edb7809350bf7d8c4024d9c8",
+      "size": 6156
+    },
+    "lcd/panel_geometry.json": {
+      "sha256": "9aba672e5a92391cecd9b981128071e30549331d69ca634f2c373252ea5419dc",
+      "size": 278
+    },
+    "lcd/runtime_evidence.py": {
+      "sha256": "9fbec5b6d51cbcab5d9dcd773aee6b2fba4e535c65001d4247e505782219d70b",
+      "size": 3386
+    },
+    "lcd/runtime_health.py": {
+      "sha256": "2b1eabfc6be453620e8d4a82b3d565c0f1c6ddb5ecdaa5d5068052e3658634ad",
+      "size": 3656
+    },
+    "lcd/runtime_mapping.py": {
+      "sha256": "fcb4a137fe17b777fe1d898e4e5c6d3cb68c0729c55a2515ab047da66bf76d26",
+      "size": 8307
+    },
+    "lcd/service.py": {
+      "sha256": "b70aefdd8a218a51ea12fd3c1f23a784ef97c73fdb37c64ad68360d493c9f2d4",
+      "size": 14222
+    },
+    "lcd/supervisor.py": {
+      "sha256": "2e52758644f0041946245bc6b3a1a57ac0640bc126f9d57df67c9edded46489d",
+      "size": 6484
+    },
+    "lcd/transport.py": {
+      "sha256": "06d1573a7777a4745436d4d7c57dabdda65632a02b67dbf03387517f39847568",
+      "size": 4071
+    },
+    "lcd/usb_link.py": {
+      "sha256": "eb685609c5fdae9b2aad4ceb8f8c2c5286b12c9347e97757d394a630042930c6",
+      "size": 5583
+    },
+    "lcd/usb_output.py": {
+      "sha256": "0c60a64c3646aedaa154944f875ccc6734912675c423de094088395c07b87a3f",
+      "size": 5307
+    },
+    "lcd/validate_lcd.py": {
+      "sha256": "0a0e1980a3f7ce48746a9f1cdee5854fdfbc561a7c6ffaf331d5eb3711997c1d",
+      "size": 2101
+    },
+    "lcd/verified_guidance.py": {
+      "sha256": "f99a3e08cf7ad2098e4fa2350fc96959b2ed67aa1650e6e05cde7d8db571a935",
+      "size": 7034
+    },
+    "shared/__init__.py": {
+      "sha256": "1596315b789ff369a615fb1a73fc8eb29d6465a63ced28ee43a647b46a709b65",
+      "size": 63
+    },
+    "shared/game_identity.py": {
+      "sha256": "86b0b6543ebf1c092ec83b781b017dee69d6b51bd1656eb867c65203079e6151",
+      "size": 3795
+    },
+    "shared/identity_bridge.py": {
+      "sha256": "9ba900707932748b17de88b518e7a822f1525ae3b041c99167ae6f63b46817a9",
+      "size": 4165
+    },
+    "web/app.py": {
+      "sha256": "6da523ce92666c5cf561a4482bb31e7bd9c9257ba5a9d228eb036d5e37a5e940",
+      "size": 45376
+    },
+    "web/archive_discovery.py": {
+      "sha256": "c155f2a4b61f6c741f9cdfe22d90a52bbbd592e8c77e923fa20e318fd471a226",
+      "size": 6210
+    },
+    "web/archive_provider.py": {
+      "sha256": "1b8ca6d7d309b24f89ec213dfa986bd7b6172f40aa65d52c4a3d57cec95b7dd9",
+      "size": 6883
+    },
+    "web/cabinet_contract.py": {
+      "sha256": "a3a983c391dbf03b0583fccf4f96c10882a60823e95ae98dce484f19467cca19",
+      "size": 7381
+    },
+    "web/catalog.py": {
+      "sha256": "bd3c891e45b74c01ac302d73c9472dc22b7dcca03a0f05e8d4adba616cde2890",
+      "size": 16860
+    },
+    "web/cheats.py": {
+      "sha256": "2f18ed6faec851e81bfde46f9723f8d8a95b1969d4181a26e80703c8f1bbe41d",
+      "size": 6698
+    },
+    "web/collect_native_evidence.py": {
+      "sha256": "b3237e3b80fceeddcbe3e47a4c09baae2c0d0481ff155423129fc1c82ccc9820",
+      "size": 8189
+    },
+    "web/config/document-providers-v1.json": {
+      "sha256": "30d264849819e069ab29746422bb0e344d6c4f76e4eb6cd97b8cb7fd7203c6ef",
+      "size": 3216
+    },
+    "web/document_manager.py": {
+      "sha256": "ffa1e5422091b7918f1cb05c861eb54213d35f9df838d8e2eea5ed6464ac35c3",
+      "size": 31194
+    },
+    "web/document_providers.py": {
+      "sha256": "8f5fd8f0041a6259ed110915ab6826225954bf3d30bd7541cbd6c2137f939a47",
+      "size": 21752
+    },
+    "web/enrichment.py": {
+      "sha256": "e96cfb73ce6cdef4c27a592fa7098aceb5cf224f2f4ab2dced47b957a69ee6a9",
+      "size": 18809
+    },
+    "web/imported_cheats.py": {
+      "sha256": "ef3f9210b9839009f30256fa0d29be21c958f2ffe084c537a9439d5a19c066a1",
+      "size": 13368
+    },
+    "web/installed_gamelists.py": {
+      "sha256": "ca632b8c8dc2c03d7d484a55bdc89ceec92ecb149d102ce3af3435eef4cabb24",
+      "size": 21529
+    },
+    "web/installed_media_audit.py": {
+      "sha256": "1ac8576b58487f81676a8ae133c21a0f1e2a50e16373cd6225980f31d6b1fa98",
+      "size": 11871
+    },
+    "web/launch.py": {
+      "sha256": "694ad313d6318bdf6705b5b972e1681db5179454336d561355442d281bac540c",
+      "size": 1998
+    },
+    "web/launch_journal.py": {
+      "sha256": "e63c702cb8f36b92a5656feb11273016d9d925080c576b1d72930ffdde7dd3a8",
+      "size": 4404
+    },
+    "web/launch_pilot.py": {
+      "sha256": "1f692f72d3ac0f803860313b162c458b7698c6711017bf2e077f6e0f0c0cb9bc",
+      "size": 5519
+    },
+    "web/maintenance_admission.py": {
+      "sha256": "5a2f42e30c78dc36aeba1e62addefa5fd6de7c6667bc0e8f0b788abf609e73b9",
+      "size": 1868
+    },
+    "web/manual_acquisition.py": {
+      "sha256": "4c9c7a1b04a5c72decbd7a32b2624b5c668f95b8891eae56dbeda6ea42586b43",
+      "size": 2331
+    },
+    "web/manuals.py": {
+      "sha256": "4d6f8d1d64732da21802ce5bd5977385f4320c074c90e797c4faf29c6a9ec526",
+      "size": 4029
+    },
+    "web/moves.py": {
+      "sha256": "cf37c4e5424987ac5e9442f9f8cdb4c565b783148d81246f0904741802707bd2",
+      "size": 2633
+    },
+    "web/native_documents.py": {
+      "sha256": "1a7e6d9498b8a54b0e03aaa427d79de22368f736f3035226c0409cd29d8958bd",
+      "size": 11122
+    },
+    "web/native_inventory.py": {
+      "sha256": "8c59710a212d0f90af861a14b315aa6a9a047b256cf5052140c64ebeca42d93f",
+      "size": 8541
+    },
+    "web/native_launch.py": {
+      "sha256": "6a9229fc503b593cd2802bf89e25ec49d062d2153996363b6d72464a1ac7aa05",
+      "size": 10379
+    },
+    "web/native_library.py": {
+      "sha256": "3b3225fe50c2571821346744e056238ebe5d4237c2cf9b51166b67cd36cc8dde",
+      "size": 17966
+    },
+    "web/persistent_state.py": {
+      "sha256": "eb2ce4faec8aa07fd9f16bacedb4f69e1cb797f0652f33264348b46d3c66b24f",
+      "size": 11709
+    },
+    "web/provider_admin.py": {
+      "sha256": "251d055a1ad96ffa02e5c1b1da5d5c69f32e763717ec76fd05268720670231ee",
+      "size": 6960
+    },
+    "web/provider_replay.py": {
+      "sha256": "c00ab129541406c27bd58bb0b3e26a51f0ac54e8310644fbf2093c96fefa7bb7",
+      "size": 3179
+    },
+    "web/shared_identity.py": {
+      "sha256": "6a969635e0aa0f0477273a63012489d82a987fe0e525f0dcff0849e38db3f15c",
+      "size": 537
+    },
+    "web/shared_media.py": {
+      "sha256": "8e2f1861df84d0559aadd2cd1b4699016dbea3f2ba9e401455cdfe2f9780a2c3",
+      "size": 16819
+    },
+    "web/static/admin.html": {
+      "sha256": "7a44ba1c2c67d30e88216899472471fd37a6a126a3c6888c5b0b0c2a6613701b",
+      "size": 3720
+    },
+    "web/static/admin.js": {
+      "sha256": "ff5c422e0951b336b8e6bd54a0d77a4d26e14bfd6da3a181e31c122aad11eb03",
+      "size": 13831
+    },
+    "web/static/app.js": {
+      "sha256": "a9bb7e393b2a83ccb8996155dc40c9ade3a4fdb39e0229c730e40f1adbd5c0fb",
+      "size": 48051
+    },
+    "web/static/index.html": {
+      "sha256": "3ef0b1ce9cdad261dcd5223a31a8d3f0b2a12bab18aac3cf098f0c58243c2c6b",
+      "size": 1531
+    },
+    "web/static/style.css": {
+      "sha256": "ca0d1e0244eafccbadab77723e2ec8ff32cf08423debe08612e9873d273d5dff",
+      "size": 21160
+    },
+    "web/supplemental_maintenance.py": {
+      "sha256": "ccf964e4f555393fe1a832b9a65063ed804653724d664a846722bc655d9b5339",
+      "size": 17121
+    }
+  },
+  "license_notices": [
+    {
+      "path": "lcd/LICENSE-TRANSPORT-GPL3.txt",
+      "scope": "transport component notice only"
+    }
+  ],
+  "pi_compatibility_verified": false,
+  "project_license_assertion": null,
+  "schema": "arcade-unified-source-bundle-v1",
+  "service_paths_configured": false,
+  "source_revision": "ad97085ebf493d67198c5291af84219f17acce0a",
+  "working_tree_state": "clean"
+}

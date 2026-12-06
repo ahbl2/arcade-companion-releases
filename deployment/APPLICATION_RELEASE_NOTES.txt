@@ -1,0 +1,5 @@
+Arcade Companion 1.0.0-rc.3
+
+The LCD follows the next native game or system selection after play. When EmulationStation leaves only a game-exit event, the LCD keeps an observed selection for the exact matching ROM when available. The verified FBNeo Street Fighter II World Warrior return can show the last observed game without joystick input. If the selection is unavailable, the LCD returns to a neutral browse screen.
+
+Play on Arcade explains when a game is already running. Exit the game on the cabinet and retry from its library entry. The existing native admission check still controls each launch.

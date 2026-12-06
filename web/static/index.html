@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101117">
+<title>Arcade Companion</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="shell">
+<aside class="sidebar">
+<a class="brand" href="/" data-nav><span class="mark" aria-hidden="true">✦</span><span>Arcade <small>Companion</small></span></a>
+<nav aria-label="Library">
+<a href="/" data-nav><span aria-hidden="true">⌂</span> Home</a>
+<a href="/?view=browse" data-nav><span aria-hidden="true">▦</span> Browse</a>
+<a href="/?view=favorites" data-nav><span aria-hidden="true">♡</span> Favorites</a>
+<a href="/settings"><span aria-hidden="true">⚙</span> Settings</a>
+</nav>
+<p class="cabinet"><span></span> Offline cabinet catalog</p>
+</aside>
+<div class="workspace">
+<header class="top"><form id="search" role="search"><label class="sr" for="query">Search the library</label><input type="search" id="query" name="q" maxlength="160" enterkeyhint="search" placeholder="Search games, systems, and genres"><button type="submit">Search</button></form></header>
+<main id="main" tabindex="-1" aria-busy="true"><p>Loading library…</p></main>
+<footer>Arcade Companion · Recalbox catalog <a id="provider-admin-link" href="/admin" hidden>· Provider admin</a></footer>
+</div>
+</div>
+<div id="message" class="sr" role="status"></div>
+</body>
+</html>
