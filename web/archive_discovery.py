@@ -15,7 +15,7 @@ IDENTIFIER = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}')
 FIELDS = 'identifier,title,creator,date,year,description,licenseurl,mediatype'
 
 
-def build_request(provider, title, system):
+def build_request(provider, title, system, *, aliases=()):
     """Build a single-page, allowlisted metadata query without performing it."""
     if (not isinstance(provider, dict) or provider.get('capability') != 'manual'
             or provider.get('adapter') != 'archive-api'
@@ -26,11 +26,18 @@ def build_request(provider, title, system):
     if (not isinstance(system, str) or not re.fullmatch(r'[a-z0-9_-]{1,40}', system)
             or (provider.get('systems') and system not in provider['systems'])):
         raise ValueError('Provider does not cover this native system')
-    if (not isinstance(title, str) or not title.strip() or len(title) > 200
-            or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF for char in title)):
+    if len(aliases) > 4 or any(
+            not isinstance(name, str) or not name.strip() or len(name) > 200
+            or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF for char in name)
+            for name in (title, *aliases)):
         raise ValueError('Invalid game title')
-    phrase = title.strip().replace('\\', '\\\\').replace('"', '\\"')
-    query = f'collection:arcademanuals AND mediatype:texts AND title:"{phrase}"'
+    def clause(name):
+        phrase = name.strip().replace('\\', '\\\\').replace('"', '\\"')
+        return f'title:"{phrase}"'
+
+    titles = dict.fromkeys((title, *aliases))
+    phrases = ' OR '.join(map(clause, titles))
+    query = 'collection:arcademanuals AND mediatype:texts AND ' + (f'({phrases})' if aliases else phrases)
     params = urlencode({'q': query, 'fl[]': FIELDS, 'rows': MAX_RESULTS,
                         'page': 1, 'output': 'json'})
     return ENDPOINT + '?' + params

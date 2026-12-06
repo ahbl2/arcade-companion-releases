@@ -70,7 +70,9 @@ UPLOAD_CHUNK = 65536
 SECTIONS = {
     SETTINGS: 'Application Updates',
     SETTINGS + '/lcd': 'LCD Display',
-    SETTINGS + '/manual-sources': 'Manual Sources',
+    # The URL and internal 'manual' capability stay unchanged for saved
+    # preferences, bookmarks and updater compatibility; only the label changes.
+    SETTINGS + '/manual-sources': 'Guide Sources',
     SETTINGS + '/cheat-sources': 'Cheat Sources',
     SETTINGS + '/maintenance': 'Storage & Maintenance',
     SETTINGS + '/system': 'System Status',
@@ -683,7 +685,8 @@ def scraper_control(capability, action='list'):
         pass
     if not isinstance(report, dict):
         report = {}
-    if capability == 'cheat' and not (SCRAPER_ROOT / 'cheat-sources.json').exists():
+    if capability == 'cheat' and not any((SCRAPER_ROOT / name).exists()
+                                         for name in ('cheat-sources.json', 'cheat-candidates.json')):
         report['index'] = 'Libretro source index missing'
     return {'automatic': config['automatic'], 'report': report}
 
@@ -852,14 +855,10 @@ class Controller:
             if action != 'list':
                 if action == 'reorder' and 'move' in request:
                     latest = call_provider(listing)
-                    if order != movable_sources(latest.get('rows', [])) or request['id'] not in order:
-                        raise ValueError('Source order changed. Refresh sources.')
-                    position = order.index(request['id'])
-                    neighbor = position + (1 if request['move'] == 'down' else -1)
-                    if not 0 <= neighbor < len(order):
-                        raise ValueError('Source is already at the end of its range.')
-                    order[position], order[neighbor] = order[neighbor], order[position]
-                    request = {**listing, 'operation': 'reorder', 'order': order, 'nonce': request['nonce']}
+                    if order != source_order(latest):
+                        raise ValueError('Source order or group changed. Refresh sources.')
+                    updated = move_source(order, request['id'], request['move'])
+                    request = {**listing, 'operation': 'reorder', 'order': updated, 'nonce': request['nonce']}
                 if action in SCRAPER_WRITES:
                     scraper_control(capability, action)
                 else:
@@ -881,7 +880,7 @@ class Controller:
             view['scraper'] = scraper_control(capability)
         nonces = {operation: secrets.token_urlsafe(32) for operation in PROVIDER_WRITES}
         self.provider_offers[capability] = (time.monotonic() + 120, current, nonces,
-                                           movable_sources(view.get('rows', [])))
+                                           source_order(view))
         return {**view, 'nonces': nonces}
 
     def status(self, path):
@@ -1269,10 +1268,6 @@ def status_page(path, view):
                          + f'<a class="secondary" href="{path}">Refresh status</a></section>', view)
 
 
-def movable_sources(rows):
-    return [row['id'] for row in rows if row['id'] != 'screenscraper']
-
-
 def scraper_progress_parts(scraper):
     report = scraper.get('report', {})
     def count(value):
@@ -1292,7 +1287,9 @@ def scraper_progress_parts(scraper):
         return '—'
 
     checked, total = (count(report.get(key)) for key in ('checked', 'total'))
-    meter = ('<progress aria-label="Source eligible games checked"'
+    full = report.get('accounting') == 1
+    progress_label = 'Library games accounted for' if full else 'Source eligible games checked'
+    meter = (f'<progress aria-label="{progress_label}"'
              + (f' max="{total or 1}" value="{checked}"'
                 if total is not None and checked is not None and checked <= total else '')
              + '></progress>')
@@ -1308,7 +1305,10 @@ def scraper_progress_parts(scraper):
                 break
             size /= 1024
     summary = settings_facts([
-        ('Games checked', shown(checked)), ('Source eligible', shown(total)),
+        ('Games checked', shown(checked)),
+        *(([('Metadata searched', shown(count(report.get('searched')))),
+             ('Pending', shown(count(report.get('pending')))),
+             ('Retrying', shown(count(report.get('retrying'))))]) if full else [('Source eligible', shown(total))]),
         ('Library games', shown(count(report.get('library')))),
     ], extra_class=' scraper-counts')
     details = settings_facts([
@@ -1323,9 +1323,17 @@ def scraper_progress_parts(scraper):
     ])
     outcomes = report.get('outcomes')
     tiles = ''
-    for item in ('downloaded', 'native present', 'already acquired', 'no match', 'error', 'blocked'):
+    categories = ('downloaded', 'native present', 'already acquired', 'candidate', 'no match',
+                  'unsupported', 'deferred', 'skipped') if full else (
+                      'downloaded', 'native present', 'already acquired', 'no match', 'error', 'blocked')
+    for item in categories:
         value = count(outcomes.get(item, 0)) if isinstance(outcomes, dict) else None
         tiles += f'<div><dt>{item.capitalize()}</dt><dd>{shown(value)}</dd></div>'
+    reasons = report.get('reasons')
+    if full and isinstance(reasons, dict) and reasons:
+        details += '<details><summary>Outcome reasons</summary>' + settings_facts([
+            (label(reason), shown(count(number))) for reason, number in list(reasons.items())[:25]
+        ]) + '</details>'
     history = report.get('history')
     events = []
     if isinstance(history, list):
@@ -1341,7 +1349,20 @@ def scraper_progress_parts(scraper):
                    if events else '<p>No recent activity.</p>'))
     overview = (f'<p class="scraper-percent"><strong>{percentage}</strong> checked</p>{meter}{summary}'
                 f'<dl class="scraper-tiles">{tiles}</dl>{details}')
-    return {'overview': overview, 'activity': activity}
+    parts = {'overview': overview, 'activity': activity}
+    guides = report.get('guideDiscovery')
+    if isinstance(guides, dict):
+        done, total = (count(guides.get(key)) for key in ('checked', 'total'))
+        parts['guides'] = settings_facts([
+            ('Status', label(guides.get('state'))),
+            ('Library accounted for', f'{shown(done)} / {shown(total)}'),
+            ('Catalog-linked observations', shown(count(guides.get('catalogLinked')))),
+            ('Pending', shown(count(guides.get('pending')))),
+            ('Next retry', stamp(guides.get('retryAt'))),
+        ])
+    else:
+        parts['guides'] = '<p>Guide discovery progress is not available yet.</p>'
+    return parts
 
 
 def scraper_progress_html(scraper):
@@ -1350,12 +1371,201 @@ def scraper_progress_html(scraper):
         for part, markup in scraper_progress_parts(scraper).items()) + '</div>'
 
 
+SOURCE_ADAPTERS = {
+    'archive-api': 'Internet Archive direct PDFs',
+    'retrokit-metadata': 'RetroKit manual catalog',
+    'libretro-snapshot': 'Libretro reviewed snapshot',
+    'cheat-reference': 'Libretro cheat catalog',
+}
+SOURCE_SYSTEMS = dict(
+    fbneo='FinalBurn Neo', mame='MAME', neogeo='Neo Geo', nes='Nintendo Entertainment System',
+    snes='Super Nintendo', gb='Game Boy', gbc='Game Boy Color', gba='Game Boy Advance',
+    n64='Nintendo 64', nds='Nintendo DS', psx='PlayStation', psp='PlayStation Portable',
+    megadrive='Sega Mega Drive', mastersystem='Sega Master System', gamegear='Sega Game Gear',
+    segacd='Sega CD', saturn='Sega Saturn', dreamcast='Sega Dreamcast', pcengine='PC Engine',
+    atari2600='Atari 2600', atari5200='Atari 5200', atari7800='Atari 7800',
+    atarilynx='Atari Lynx', atarijaguar='Atari Jaguar',
+)
+# Built-in sign-in presets follow docs/PROVIDER_AUTHENTICATION_REVIEW.md (2026-12-06).
+# Kinds: none, optional, native, unknown. Unknown is never shown as "no sign-in".
+# Optional credentials are not entered here: Settings uses plaintext LAN HTTP and
+# no encrypted provisioning path or credential consumer exists (docs/RC7_FINAL_SETTINGS.md).
+# Every current public search works without them.
+CREDENTIAL_PENDING = ('Not needed for current public searches. Optional sign-in cannot be entered '
+                      'here because Settings uses unencrypted LAN HTTP, which must not carry '
+                      'reusable credentials.')
+SOURCE_PRESETS = (
+    # (host, path prefix, kind, sign-in label, setup instruction, documentation, benchmark evidence)
+    ('archive.org', '/details/retrokit-manuals', 'optional', 'None for the public catalog',
+     'Optional Internet Archive login applies only to supported account-specific downloads. '
+     + CREDENTIAL_PENDING, 'https://retrokit.dev/manual/settings',
+     'Benchmark candidate: 10 of 10 sample games had a title and system catalog match '
+     '(8 English). No verified file acquisition.'),
+    ('archive.org', '', 'optional', 'None for public metadata',
+     'An optional account applies only to eligible account-specific operations. ' + CREDENTIAL_PENDING,
+     'https://doc-tools.readthedocs.io/en/ia-test-gsod/item-search-apis.html',
+     'Benchmark candidate: 1 of 10 sample games in the arcade manuals collection; broader '
+     'search found potential results for 8 of 10. No verified file acquisition.'),
+    ('www.screenscraper.fr', '', 'native', 'Managed by Recalbox',
+     'Recalbox keeps its own ScreenScraper sign-in. Change it in the Recalbox scraper menu. '
+     'Companion does not copy or reuse it.', 'https://www.screenscraper.fr/webapi2.php', ''),
+    ('github.com', '/libretro/libretro-database', 'optional', 'None for public data',
+     'An optional GitHub token only raises the API request quota. ' + CREDENTIAL_PENDING,
+     'https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api',
+     'Benchmark candidate: correct-system title matches for 6 of 10 sample games. '
+     'No verified file acquisition.'),
+    ('github.com', '/finalburnneo/FBNeo-cheats', 'optional', 'None for public data',
+     'An optional GitHub token only raises the API request quota. ' + CREDENTIAL_PENDING,
+     'https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api',
+     'Benchmark candidate: exact sf2 match only among the arcade sample games. '
+     'Item rights and adapter readiness are pending.'),
+    ('arcarc.xmission.com', '', 'none', 'None for the public directory',
+     'Automated mirroring is not permitted.', 'https://arcarc.xmission.com/archive/', ''),
+    ('arcadertfm.com', '', 'unknown', 'Unknown for automated access',
+     'Public browsing needs no sign-in, but no automated endpoint is verified.',
+     'https://arcadertfm.com/licence', ''),
+    ('www.gamesdatabase.org', '', 'unknown', 'Unknown for automated access',
+     'Written approval is required. An ordinary account is not sufficient.',
+     'https://www.gamesdatabase.org/tou', ''),
+    ('www.progettosnaps.net', '', 'unknown', 'Unknown for automated access',
+     'No verified sign-in or API contract.', 'https://www.progettosnaps.net/', ''),
+    ('www.arcade-museum.com', '', 'unknown', 'Unknown for automated access',
+     'Written approval is required.', 'https://www.arcade-museum.com/terms-of-use', ''),
+    ('www.replacementdocs.com', '', 'unknown', 'Unknown',
+     'No verified automated sign-in contract.', 'https://replacementdocs.com/download.php', ''),
+    ('replacementdocs.com', '', 'unknown', 'Unknown',
+     'No verified automated sign-in contract.', 'https://replacementdocs.com/download.php', ''),
+    ('www.mamecheat.co.uk', '', 'unknown', 'Unknown',
+     'No verified sign-in contract.', 'https://www.mamecheat.co.uk/', ''),
+    ('gamehacking.org', '', 'unknown', 'Unknown for automated access',
+     'Public browsing only. No verified API sign-in contract.', 'https://gamehacking.org/download', ''),
+    ('www.neoseeker.com', '', 'unknown', 'Unknown for automated access',
+     'Written permission is required.', 'https://www.neoseeker.com/info/legal.html', ''),
+)
+# Tested rankings from the ten-game review of 2026-12-06 (docs/RC7_GUIDE_BACKEND.md,
+# private development benchmark logs). Evidence only: the owner's
+# saved source priority stays authoritative and is never reordered from these.
+# (name, measured result, limitation)
+GUIDE_RANKING = (
+    ('Shmups Wiki', 'Reviewed links for 2 of 10 sample games',
+     'Gameplay guides for Ikaruga and Chaos Field (Dreamcast).'),
+    ('MKKomplete', 'Reviewed link for 1 of 10', 'Street Fighter II World Warrior move list (arcade). '
+     'Its source repository is rechecked for changes weekly.'),
+    ('MKWarehouse', 'Reviewed link for 1 of 10', 'Mortal Kombat 3 codes (arcade revision 2.1).'),
+    ('StrategyWiki', 'Candidates for 4 of 10, none reviewed yet',
+     'Matched automatically by title through the public Wikidata catalog. Game pages may show these '
+     'only as catalog matches, not as reviewed guides.'),
+    ('GameFAQs', 'Candidates for 2 of 10, none reviewed yet', 'No automated access. Reviewed by hand only.'),
+    ('Gaming History', 'Supporting evidence for 1 of 10', 'Confirms the Mortal Kombat 3 revision. Not a player guide.'),
+    ('RetroAchievements', 'Release context for 1 of 10', 'Identifies the Ikaruga release. Little play instruction.'),
+)
+MANUAL_RANKING = (
+    ('RetroKit manual catalog', 'Catalog candidates for 10 of 10 sample games (8 English)',
+     'Metadata only. No verified file download yet.'),
+    ('Internet Archive', 'In the arcade manuals collection for 1 of 10. Broad search: possible results for 8 of 10',
+     'Broad results include other editions and unclear rights. No verified file download yet.'),
+)
+CHEAT_RANKING = (
+    ('Libretro Database', 'Same-platform leads for 6 of 10 sample games (4 exact edition)',
+     'Console cheats. Runtime match and item rights still need review.'),
+    ('FBNeo Cheats', 'Exact match for 1 of 2 arcade sample games (sf2)',
+     'Arcade only. No mk3 file. Runtime match and item rights still need review.'),
+)
+UNTESTED_NOTE = {
+    'manual': 'Other manual sources were not tested because written approval is required or '
+              'automated access is unknown.',
+    'cheat': 'Pugsy MAME Cheats was not tested because research access was blocked.',
+}
+# Observed readiness strings that mean the last idle check succeeded.
+READINESS_PASSED = frozenset(('Pinned TSV validated', 'Pinned catalog validated',
+                              'Reviewed member index loaded', 'Metadata connection verified'))
+
+
+def source_preset(url):
+    """Return the reviewed sign-in preset for a source URL, or the custom default."""
+    try:
+        parts = urlsplit(url if isinstance(url, str) else '')
+        host, path = (parts.hostname or '').lower(), parts.path
+    except ValueError:
+        host, path = '', ''
+    for preset_host, prefix, kind, label, setup, docs, evidence in SOURCE_PRESETS:
+        if host == preset_host and path.casefold().startswith(prefix.casefold()):
+            return dict(kind=kind, label=label, setup=setup, docs=docs, evidence=evidence)
+    return dict(kind='unknown', label='Unknown (custom source)',
+                setup='Custom sources may use only sign-in modes implemented by their adapter. '
+                      'No credential entry is available.', docs='', evidence='')
+
+
+ARCHIVE_MANUALS_URL = 'https://archive.org/details/arcademanuals'
+RETROKIT_MANUALS_URL = 'https://archive.org/details/retrokit-manuals'
+LIBRETRO_DATABASE_URL = 'https://github.com/libretro/libretro-database'
+
+
+def source_availability(row, legacy):
+    config = row['config']
+    native = row['id'] == 'screenscraper'
+    adapter, url = config['adapter'], config['url']
+    access = config.get('access_status')
+    archive = adapter == 'archive-api' and url == ARCHIVE_MANUALS_URL
+    retrokit = adapter == 'retrokit-metadata' and url == RETROKIT_MANUALS_URL
+    libretro = adapter in ('cheat-reference', 'libretro-snapshot') and url == LIBRETRO_DATABASE_URL
+    status, advice, readiness_key, can_enable = 'Unavailable', 'Choose a supported source below.', '', False
+    if native:
+        status, advice = 'Native only', 'Manage ScreenScraper in Recalbox.'
+    elif archive:
+        status, advice = 'Disabled', 'Searches public metadata and checks eligible direct PDFs.'
+        readiness_key, can_enable = 'archive', access in ('unreviewed', 'api_metadata_only')
+    elif legacy and (retrokit or libretro and access != 'written_permission_verified'):
+        status, advice = 'Setup needed', 'Install a compatible provider policy through the approved kit procedure.'
+    elif retrokit and access in ('unreviewed', 'api_metadata_only'):
+        status, advice = 'Disabled', 'Prepare a pinned ManualKit TSV for each system you want to search.'
+        readiness_key, can_enable = 'retrokit', True
+    elif libretro:
+        status, advice = 'Setup needed', 'Prepare a pinned title catalog and review exact runtime and item rights for downloads.'
+        readiness_key = 'libretro'
+        can_enable = (adapter == 'cheat-reference' and not legacy
+                      and access in ('unreviewed', 'api_metadata_only')
+                      or access == 'written_permission_verified' and bool(config.get('access_evidence')))
+        if not can_enable:
+            status = 'Restricted'
+            advice = 'This source requires verified permission before it can be enabled.'
+    elif access in ('written_permission_required', 'no_mirroring'):
+        status, advice = 'Restricted', 'Obtain permission from the source owner. This adapter has no installed search.'
+    if not can_enable and archive:
+        status, advice = 'Restricted', 'Review source access before enabling.'
+    group = ('native' if native else 'active' if config['enabled'] else 'ready' if can_enable
+             else 'setup' if status == 'Setup needed' else 'inactive')
+    return group, status, advice, readiness_key
+
+
+def source_order(view):
+    legacy = view.get('legacyPolicy')
+    return [(row['id'], source_availability(row, legacy)[0])
+            for row in view.get('rows', []) if row['id'] != 'screenscraper']
+
+
+def move_source(order, provider_id, direction):
+    ids = [key for key, _ in order]
+    if provider_id not in ids:
+        raise ValueError('Source cannot be reordered.')
+    position = ids.index(provider_id)
+    group = order[position][1]
+    positions = [index for index, (_, key) in enumerate(order) if key == group]
+    neighbor = positions.index(position) + (1 if direction == 'down' else -1)
+    if not 0 <= neighbor < len(positions):
+        raise ValueError('Source is already at the end of its group.')
+    target = positions[neighbor]
+    # Swap only the two group neighbors, leaving other sources in their saved slots.
+    ids[position], ids[target] = ids[target], ids[position]
+    return ids
+
+
 def provider_page(capability, view):
     escape = html.escape
     path = next(path for path, name in PROVIDER_PATHS.items() if name == capability)
     rows = view.get('rows', [])
     nonces = view.get('nonces', {})
-    movable = movable_sources(rows)
+    legacy = view.get('legacyPolicy')
 
     def form(action, content, provider_id=None, label=None, accessible=None):
         hidden = f'<input type="hidden" name="id" value="{escape(provider_id)}">' if provider_id else ''
@@ -1369,41 +1579,56 @@ def provider_page(capability, view):
     def config_inputs(config):
         def field(key, label, kind='text', constraints=''):
             value = config.get(key)
-            if key == 'systems':
-                value = ' '.join(value or [])
             value = '' if value is None else str(value)
             return (f'<label class="settings-field">{label}<input type="{kind}" name="config_{key}"'
                     f' value="{escape(value)}" {constraints}></label>')
 
-        adapters = ('official-api', 'archive-api', 'retrokit-metadata', 'catalog-index', 'fixture') if capability == 'manual' else (
-            'cheat-reference', 'libretro-snapshot', 'fbneo-snapshot', 'pugsy-xml-snapshot', 'fixture')
-        options = ''.join(f'<option value="{adapter}"'
-                          + (' selected' if config['adapter'] == adapter else '')
-                          + f'>{adapter}</option>' for adapter in adapters)
-        return ('<div class="source-fields">'
-                + field('name', 'Name', constraints='required maxlength="120"')
+        selected = config['adapter']
+        adapters = ('cheat-reference', 'libretro-snapshot')
+        if capability == 'manual':
+            adapters = ('archive-api',) if legacy else ('archive-api', 'retrokit-metadata')
+        options = ''.join(
+            f'<option value="{escape(value)}"' + (' selected' if value == selected else '')
+            + f'>{escape(SOURCE_ADAPTERS.get(value, "Existing source type"))}</option>'
+            for value in dict.fromkeys((*adapters, selected)))
+        language = config.get('language') or ('en' if capability == 'manual' else '')
+        languages = {'en': 'English', 'any': 'Prefer English, allow other languages',
+                     '': 'Any language', 'fr': 'French', 'de': 'German', 'ja': 'Japanese', 'es': 'Spanish'}
+        language_options = ''.join(
+            f'<option value="{escape(value)}"' + (' selected' if value == language else '')
+            + f'>{escape(languages.get(value, value))}</option>'
+            for value in dict.fromkeys((*(languages.keys() if capability == 'cheat'
+                                         else ('en', 'any', 'fr', 'de', 'ja', 'es')), language)))
+        selected_systems = config.get('systems', ())
+        systems = ''.join(
+            f'<option value="{escape(system)}"' + (' selected' if system in selected_systems else '')
+            + f'>{escape(SOURCE_SYSTEMS.get(system, system))}</option>'
+            for system in sorted(SOURCE_SYSTEMS.keys() | set(selected_systems),
+                                 key=lambda system: SOURCE_SYSTEMS.get(system, system).casefold()))
+        return (field('name', 'Name', constraints='required maxlength="120"')
+                + '<details><summary>Advanced settings</summary><div class="source-fields">'
                 + field('url', 'Source URL', 'url', 'required maxlength="2048"')
                 + f'<label class="settings-field">Adapter<select name="config_adapter">{options}</select></label>'
                 + field('priority', 'Priority', 'number', 'required min="1" max="1000000"')
-                + field('systems', 'Native system IDs (space-separated)')
-                + field('language', 'Language code')
+                + '<label class="settings-field">Systems (none selected uses source defaults)'
+                + f'<select name="config_systems" multiple>{systems}</select></label>'
+                + f'<label class="settings-field">Language<select name="config_language">{language_options}</select></label>'
                 + field('rate_limit', 'Requests per minute', 'number', 'min="1" max="60000"')
-                + '</div>')
+                + '</div></details>')
 
     scraper = view.get('scraper', {})
     label = capability.title()
+    run_label = {'manual': 'Run Guide and Manual Search', 'cheat': 'Run Cheat Scraper'}[capability]
     automatic = scraper.get('automatic', True)
 
     def changes_input(changes):
         return f'<input type="hidden" name="changes" value="{escape(json.dumps(changes))}">'
 
-    libretro_url = 'https://github.com/libretro/libretro-database'
-    retrokit_url = 'https://archive.org/details/retrokit-manuals'
     scraper_actions = ''
     if all(action in nonces for action in SCRAPER_WRITES):
         scraper_actions = (
             '<div class="settings-actions">'
-            + form('scraper-run', '', label=f'Run {label} Scraper')
+            + form('scraper-run', '', label=run_label)
             + form('scraper-auto-off' if automatic else 'scraper-auto-on', '',
                    label='Turn automatic off' if automatic else 'Turn automatic on')
             + '</div>')
@@ -1412,96 +1637,181 @@ def provider_page(capability, view):
         '<section id="overview" class="settings-panel" data-scraper-tabpanel>'
         + scraper_actions + '<div data-progress-part="overview">'
         + progress['overview'] + '</div></section>')
+
+    def ranking(rows, note):
+        items = ''.join(f'<li><strong>{escape(name)}</strong> <span>{escape(result)}</span>'
+                        f'<small>{escape(limit)}</small></li>' for name, result, limit in rows)
+        return ('<div class="source-ranking"><h3>Tested ranking · 10 sample games</h3>'
+                f'<ol>{items}</ol><p>{escape(note)}</p></div>')
+
+    report_readiness = scraper.get('report', {}).get('readiness', {})
+    report_readiness = report_readiness if isinstance(report_readiness, dict) else {}
+    guide_ready = report_readiness.get('guides')
+    guide_ready = (guide_ready[:180] if isinstance(guide_ready, str) and guide_ready else
+                   'Not reported to Settings yet. A game page’s Guides tab shows the links it has.')
+    guide_facts = (('Finds', 'Web pages for how to play, special moves, tips and walkthroughs. '
+                             'Game pages open them in a new tab. Nothing is downloaded.'),
+                   ('Search', 'Automatic during idle maintenance, using sources fixed in the signed release.'),
+                   ('Readiness', guide_ready),
+                   ('Sign-in', 'None. Public catalog data and public pages.'),
+                   ('Controls', 'The automatic switch on Overview pauses guide discovery too. Individual guide source order is not configurable yet.'))
+    guide_panel = (
+        '<section class="source-kind" aria-labelledby="guide-links">'
+        '<h2 id="guide-links">Game guide links</h2><dl class="source-meta">'
+        + ''.join(f'<div><dt>{term}</dt><dd>{escape(value)}</dd></div>' for term, value in guide_facts)
+        + '</dl><div data-progress-part="guides">' + progress['guides'] + '</div>'
+        + ranking(GUIDE_RANKING, 'Only reviewed links are marked verified. Catalog matches are labelled as '
+                  'not content-reviewed. Other unverified candidates are not linked.')
+        + '</section>' if capability == 'manual' else '')
     source_note = (
-        '<p><a href="https://archive.org/details/retrokit-manuals">RetroKit manual catalog</a>'
-        ' reports candidates from a pinned source index. Internet Archive searches for eligible direct PDFs.</p>'
+        '<section class="source-kind" aria-labelledby="manual-pdfs"><h2 id="manual-pdfs">Original manual PDFs</h2>'
+        '<p>Optional downloads of original manuals. '
+        f'<a href="{RETROKIT_MANUALS_URL}">RetroKit manual catalog</a>'
+        ' reports candidates from pinned metadata. Internet Archive searches for eligible direct PDFs. '
+        'Results stay candidates until a file is verified.</p>'
+        + ranking(MANUAL_RANKING, 'The search uses your saved source order. ' + UNTESTED_NOTE['manual'])
+        + '</section>'
         if capability == 'manual' else
         '<p>Libretro uses a prepared index. Retrieval requires an exact runtime match, item rights '
-        'and a fresh native inventory gap.</p>')
-    cards = []
-    for row in rows:
+        'and a fresh native inventory gap.</p>'
+        + ranking(CHEAT_RANKING, 'The search uses your saved source order. ' + UNTESTED_NOTE['cheat']))
+    about_sources = ('<details class="settings-panel"><summary>About sources and tested rankings</summary>'
+                     '<p>Recalbox sources take priority.</p>' + guide_panel + source_note + '</details>')
+
+    def source_card(row, availability, index, total):
         provider_id, config = row['id'], row['config']
         name = escape(config['name'])
         native = provider_id == 'screenscraper'
-        status = 'Native reference' if native else ('Enabled' if config['enabled'] else 'Disabled')
-        archive = (config['adapter'] == 'archive-api'
-                   and config['url'] == 'https://archive.org/details/arcademanuals'
-                   and config.get('access_status') == 'api_metadata_only')
-        libretro = (config['adapter'] == 'cheat-reference' and config['url'] == libretro_url
-                    and config.get('access_status') == 'unreviewed')
+        url = config['url']
+        group, status, advice, readiness_key = availability
         enable = {'enabled': True}
-        if libretro:
+        if group == 'ready' and config.get('access_status') in ('unreviewed', 'api_metadata_only'):
             enable.update(access_status='api_metadata_only',
-                          access_notes='Pinned member metadata. Downloads require separate item approval.',
+                          access_notes='Public metadata. Acquisition requires verified item rights.',
                           access_evidence='docs/PROVIDER_ACCESS_REVIEW.md')
-        metadata = config.get('access_status') == 'api_metadata_only' and (
-            config['adapter'], config['url']) in {
-                ('retrokit-metadata', retrokit_url),
-                ('cheat-reference', libretro_url),
-            }
-        review = ('Public metadata and licensed PDFs' if archive else
-                  (config.get('access_status') or 'unreviewed').replace('_', ' ').capitalize())
-        controls = 'Pinned' if native else ''
-        editor = ''
+        observed = report_readiness.get(readiness_key) if readiness_key else None
+        observed = observed[:180] if isinstance(observed, str) and observed else ''
+        if config['enabled'] and readiness_key:
+            index_ready = observed in READINESS_PASSED - {'Metadata connection verified'}
+            status = 'Enabled' if readiness_key == 'archive' or index_ready else 'Setup needed'
+        if native:
+            ready, tone = 'Recalbox native scraper', 'native'
+        elif not readiness_key:
+            ready, tone = 'No installed search for this source', 'none'
+        elif observed in READINESS_PASSED:
+            ready, tone = 'Last idle check passed: ' + observed, 'passed'
+        elif observed:
+            ready, tone = 'Last idle check needs attention: ' + observed, 'attention'
+        else:
+            ready, tone = 'Not checked yet. Checked during the next idle scraper pass.', 'unchecked'
+        preset = source_preset(url)
+        systems = config.get('systems', ())
+        scope = ', '.join(SOURCE_SYSTEMS.get(system, system) for system in systems) or 'Source-supported systems'
+        facts = [('Sign-in', preset['label']), ('Systems', scope)]
+        if preset['evidence']:
+            facts.append(('Evidence', preset['evidence']))
+        meta = '<dl class="source-meta">' + ''.join(
+            f'<div><dt>{term}</dt><dd>{escape(value)}</dd></div>' for term, value in facts) + '</dl>'
+        docs = (f' <a href="{escape(preset["docs"])}" target="_blank" rel="noopener noreferrer"'
+                ' referrerpolicy="no-referrer">Provider terms and documentation</a>' if preset['docs'] else '')
+        setup = (f'<details class="source-setup"><summary aria-label="Sign-in and setup for {name}">'
+                 f'Sign-in and setup</summary>{meta}'
+                 f'<p>{escape(advice[:500])}</p><p>{escape(preset["setup"])}{docs}</p></details>')
+        controls = editor = ''
         if nonces and not native:
-            index = movable.index(provider_id)
             moves = []
-            for direction, icon, available in (('up', '↑', index > 0), ('down', '↓', index < len(movable) - 1)):
+            for direction, icon, available in (('up', '↑', index > 0), ('down', '↓', index < total - 1)):
                 if available:
                     moves.append(form('reorder', f'<input type="hidden" name="move" value="{direction}">',
                                       provider_id, icon, f'Move {config["name"]} {direction}'))
-            controls = ''.join(moves)
+            toggle = (form('disable', '', provider_id, 'Disable source', f'Disable {config["name"]}')
+                      if config['enabled'] else form('edit', changes_input(enable), provider_id, 'Enable source',
+                                                  f'Enable {config["name"]}') if group == 'ready' else
+                      '<p class="source-locked">Cannot be enabled</p>')
+            controls = f'<div class="source-controls">{toggle}<div class="source-actions">{"".join(moves)}</div></div>'
             editor = (
                 f'<details class="source-editor"><summary aria-label="Edit {name}">Edit</summary>'
                 f'{form("edit", config_inputs(config), provider_id, "Save changes")}'
-                + (form('disable', '', provider_id, 'Disable source') if config['enabled'] else
-                   form('edit', changes_input(enable), provider_id, 'Enable source')
-                   if archive or metadata or (libretro and not view.get('legacyPolicy')) else '')
+                + f'<p class="source-url">{escape(url)}</p>'
                 + '<details class="source-remove"><summary>Remove source</summary>'
                 + form('delete', '<label class="settings-check"><input type="checkbox" name="confirmed" '
                        'value="yes" required>Confirm removal</label>', provider_id, 'Remove source')
                 + '</details></details>')
-        cards.append(
-            '<details class="settings-panel source-record">'
-            f'<summary><span>{name}</span><small>{status} · {config["priority"]}</small></summary>'
-            f'<p class="source-url">{escape(config["url"])}</p><p>{escape(review)}</p>'
-            f'<div class="source-actions">{controls}</div>{editor}</details>')
-    table = ''.join(cards) if cards else '<p>No sources configured.</p>' if nonces else ''
+        state = status.lower().replace(' ', '-')
+        return (f'<article class="settings-panel source-record" data-source-state="{state}"'
+                f' data-readiness="{tone}">'
+                f'<div class="source-head"><h3>{name}</h3><small class="source-status">{status}'
+                f' · Priority {config["priority"]}</small></div>'
+                f'<dl class="source-meta"><div><dt>Readiness</dt><dd>{escape(ready)}</dd></div></dl>'
+                f'{controls}{editor}{setup}</article>')
+
+    groups = {key: [] for key in ('active', 'ready', 'native', 'setup', 'inactive')}
+    for row in rows:
+        availability = source_availability(row, legacy)
+        groups[availability[0]].append((row, availability))
+    grouped = {key: [source_card(row, availability, index, len(entries))
+                     for index, (row, availability) in enumerate(entries)]
+               for key, entries in groups.items()}
+    table = ''
+    for key, heading in (('active', 'Enabled'), ('ready', 'Can be enabled'), ('native', 'Managed by Recalbox')):
+        if grouped[key] or key == 'active' and rows:
+            table += (f'<h3 class="source-group">{heading}</h3>'
+                      + (''.join(grouped[key]) or '<p class="source-locked">No source is enabled.</p>'))
+    for key, css, heading, note in (
+            ('setup', 'source-needs-setup', 'Needs setup',
+             'Kept with your saved settings and order. These need a prepared index or a compatible '
+             'provider policy before they can be enabled.'),
+            ('inactive', 'source-inactive', 'Restricted and unavailable sources',
+             'Kept with your saved settings and order. These cannot run until access is verified '
+             'or a supported search is installed.')):
+        if grouped[key]:
+            table += (f'<details class="{css}"><summary>{heading} ({len(grouped[key])})</summary>'
+                      + ''.join(grouped[key]) + f'<p>{note}</p></details>')
+    if not rows:
+        table = '<p>No sources configured.</p>' if nonces else ''
     add = ''
     if nonces:
-        defaults = {'adapter': 'catalog-index' if capability == 'manual' else 'cheat-reference', 'priority': 100}
+        defaults = (dict(adapter='archive-api', url=ARCHIVE_MANUALS_URL, priority=100) if capability == 'manual'
+                    else dict(adapter='cheat-reference', url=LIBRETRO_DATABASE_URL, priority=100))
         add = ('<details class="settings-panel"><summary>Add source</summary>'
-               '<p>New sources are saved disabled.</p>'
+               '<p>New sources start disabled. Search requires a supported adapter and its approved URL.</p>'
                + form('add', config_inputs(defaults), label='Add source') + '</details>')
-        if capability == 'manual' and not view.get('legacyPolicy') and not any(row['config']['url'] == retrokit_url
-                                              and row['config']['adapter'] == 'retrokit-metadata' for row in rows):
-            changes = dict(name='RetroKit / ManualKit', url=retrokit_url, adapter='retrokit-metadata',
-                           priority=100, enabled=True, access_status='api_metadata_only',
-                           access_notes='Pinned public source TSV metadata for candidate review.',
-                           access_evidence='docs/RETROKIT_MANUAL_PROVIDER_REVIEW.md')
-            add += '<div class="settings-panel">' + form(
-                'add', changes_input(changes), label='Add RetroKit candidate source') + '</div>'
+        presets = ([('Internet Archive', ARCHIVE_MANUALS_URL, 'archive-api', 'Add Internet Archive source')]
+                   if capability == 'manual' else [])
+        if not legacy:
+            presets += ([('RetroKit / ManualKit', RETROKIT_MANUALS_URL, 'retrokit-metadata', 'Add and enable RetroKit candidate source')]
+                        if capability == 'manual' else
+                        [('Libretro Database', LIBRETRO_DATABASE_URL, 'cheat-reference', 'Add Libretro candidate source')])
+        for name, url, adapter, button_label in presets:
+            if any(row['config']['url'] == url and row['config']['adapter'] == adapter for row in rows):
+                continue
+            changes = dict(name=name, url=url, adapter=adapter, priority=100, enabled=adapter == 'retrokit-metadata',
+                           language='en' if capability == 'manual' else None, access_status='api_metadata_only',
+                           access_notes='Public source metadata. Acquisition requires separate verification.',
+                           access_evidence='docs/PROVIDER_ACCESS_REVIEW.md')
+            add += '<div class="settings-panel">' + form('add', changes_input(changes), label=button_label) + '</div>'
     tabs = ''.join(f'<a id="tab-{tab}" href="#{tab}">{tab.title()}</a>'
                    for tab in ('overview', 'sources', 'activity'))
     return settings_page(path, (
         settings_message(view.get('message', ''))
         + (settings_message('The pinned provider helper needs a compatible policy for '
                             + ('Libretro metadata.' if capability == 'cheat' else 'RetroKit metadata.'))
-           if view.get('legacyPolicy') else '')
+           if legacy else '')
         + f'<nav class="scraper-tabs" aria-label="{label} scraper sections">{tabs}</nav>'
         + f'<div class="scraper-dashboard" data-scraper-progress="{path}/progress">'
         + scraper_panel
         + '<section id="sources" class="scraper-sources" data-scraper-tabpanel>'
-        + '<p>Recalbox sources take priority.</p>' + source_note + table + add + '</section>'
+        + table + add + about_sources + '</section>'
         + '<section id="activity" class="settings-panel" data-scraper-tabpanel>'
         + '<div data-progress-part="activity">' + progress['activity'] + '</div></section>'
         + '<p data-scraper-refresh role="status"></p></div>'), view)
 
 
 def provider_form(capability, form):
-    if any(len(values) != 1 for values in form.values()):
+    systems = form.get('config_systems', [])
+    if any(len(values) != 1 for key, values in form.items() if key != 'config_systems'):
         raise ValueError('Duplicate form field')
-    fields = {key: values[0] for key, values in form.items()}
+    fields = {key: values[0] for key, values in form.items() if key != 'config_systems'}
     action = fields.pop('operation', None)
     if action not in PROVIDER_WRITES:
         raise ValueError('Invalid provider operation')
@@ -1509,7 +1819,7 @@ def provider_form(capability, form):
               if key.startswith('config_')}
     if config:
         if 'changes' in fields or set(config) != {'name', 'url', 'adapter', 'priority',
-                                                   'systems', 'language', 'rate_limit'}:
+                                                   'language', 'rate_limit'}:
             raise ValueError('Invalid source form fields')
         for key in ('priority', 'rate_limit'):
             value = config[key]
@@ -1519,9 +1829,11 @@ def provider_form(capability, form):
                 config[key] = int(value)
             else:
                 raise ValueError('Invalid numeric source field')
-        config['systems'] = config['systems'].split()
+        config['systems'] = ' '.join(systems).split()
         config['language'] = config['language'] or None
         fields['changes'] = config
+    elif systems:
+        raise ValueError('Unexpected source system selection')
     elif 'changes' in fields:
         fields['changes'] = json.loads(fields['changes'], object_pairs_hook=unique_object)
     if 'order' in fields:

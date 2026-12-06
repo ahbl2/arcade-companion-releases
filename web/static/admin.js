@@ -11,7 +11,7 @@ const capability = field('capability');
 const adapter = field('adapter');
 const url = field('url');
 const sourceType = {'/settings/manual-sources': 'manual', '/settings/cheat-sources': 'cheat'}[window.location.pathname];
-const sourceTitles = {manual: 'Manual Sources', cheat: 'Cheat Sources'};
+const sourceTitles = {manual: 'Guide Sources', cheat: 'Cheat Sources'};
 if (sourceType) {
   document.querySelector('h1').textContent = sourceTitles[sourceType];
   document.title = sourceTitles[sourceType] + ' · Arcade Companion';
@@ -184,7 +184,7 @@ async function refresh() {
   login.hidden = true;
   panel.hidden = false;
   listing.replaceChildren();
-  for (const [type, heading] of [['manual', 'Manual providers'], ['cheat', 'Cheat providers']]) {
+  for (const [type, heading] of [['manual', 'Guide providers (manuals)'], ['cheat', 'Cheat providers']]) {
     if (sourceType && type !== sourceType) continue;
     const section = document.createElement('section');
     if (!sourceType) section.append(node('h2', heading));

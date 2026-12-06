@@ -50,19 +50,22 @@ function favoriteIds() {
   }
 }
 
+const nativeFavorites = () => Boolean(home.generation || home.savedNative);
+
+// Recalbox owns cabinet favorites and the shared write gate is closed, so native
+// mode shows a non-interactive badge only for a confirmed favorite. Unknown or
+// false states show nothing rather than a disabled control that looks actionable.
+function favoriteBadge(game, compact) {
+  if (game.cabinetFavorite !== true) return null;
+  const node = el('span', compact ? '♥' : '♥ Cabinet favorite', compact ? 'fav-badge' : 'fav-badge wide');
+  node.setAttribute('role', 'img');
+  node.setAttribute('aria-label', 'Cabinet favorite');
+  node.title = 'Cabinet favorite · snapshot read-only';
+  return node;
+}
+
 function favoriteButton(game, compact) {
-  if (home.generation || home.savedNative) {
-    const known = typeof game.cabinetFavorite === 'boolean';
-    const saved = game.cabinetFavorite === true;
-    const label = known ? (saved ? 'Cabinet favorite' : 'Not a cabinet favorite') : 'Cabinet favorite unknown';
-    const node = el('button', compact ? (saved ? '♥' : '♡') : label, compact ? 'heart' : 'secondary');
-    node.type = 'button';
-    node.disabled = true;
-    node.title = label + ' · snapshot read-only';
-    node.setAttribute('aria-label', node.title + ' · ' + game.title);
-    if (known) node.setAttribute('aria-pressed', saved);
-    return node;
-  }
+  if (nativeFavorites()) return favoriteBadge(game, compact);
   const update = node => {
     const saved = favoriteIds().includes(game.id);
     node.textContent = compact ? (saved ? '♥' : '♡') : 'Favorite';
@@ -158,7 +161,9 @@ function card(game, history) {
   copy.append(title, el('small', systemName(game.system)));
   if (history) copy.append(el('small', readableDate(history.receipt), 'receipt'));
   anchor.append(visual, copy);
-  item.append(anchor, favoriteButton(game, true));
+  item.append(anchor);
+  const favorite = favoriteButton(game, true);
+  if (favorite) item.append(favorite);
   return item;
 }
 
@@ -328,7 +333,10 @@ function gameList(games, params, state) {
   }
   head.append(row);
   const body = el('tbody');
-  for (const game of games) {
+  const modes = games.map(game => gameLaunchState(game, state));
+  const reasons = launchReasons(modes);
+  const native = nativeFavorites();
+  games.forEach((game, index) => {
     const item = el('tr');
     const title = el('th');
     title.scope = 'row';
@@ -339,27 +347,56 @@ function gameList(games, params, state) {
       onArtworkError(image, game, () => image.remove());
       thumb.append(image);
     }
-    anchor.append(thumb, el('span', game.title));
+    anchor.append(thumb, el('span', game.title, 'row-title'));
+    // Native favorites are a status mark beside the title; Play is the only row action.
+    const badge = native ? favoriteBadge(game, true) : null;
+    if (badge) anchor.append(badge);
     title.append(anchor);
     item.append(title);
     for (const [name, value] of [['System', systemName(game.system)], ['Genre', game.genre],
       ['Year', game.year], ['Players', game.players]]) {
       const cell = el('td');
+      cell.dataset.col = name.toLowerCase();
       cell.append(el('span', name + ' ', 'mobile-label'), document.createTextNode(value || 'Unknown'));
       item.append(cell);
     }
     const actions = el('td', undefined, 'row-actions');
     const play = button('Play', () => openLaunch(game));
     play.setAttribute('aria-label', 'Play on Arcade: ' + game.title);
-    const mode = gameLaunchState(game, state);
-    play.disabled = !['mock-ready', 'pilot-ready', 'native-ready'].includes(mode);
+    const mode = modes[index];
+    play.disabled = !launchReady(mode);
     play.title = launchMessages[mode] || '';
-    actions.append(favoriteButton(game, false), play);
+    if (play.disabled && reasons.ids.has(mode)) play.setAttribute('aria-describedby', reasons.ids.get(mode));
+    if (!native) actions.append(favoriteButton(game, true));
+    actions.append(play);
     item.append(actions);
     body.append(item);
-  }
+  });
+  if (reasons.caption) table.append(reasons.caption);
   table.append(head, body);
   return table;
+}
+
+const launchReady = mode => ['mock-ready', 'pilot-ready', 'native-ready'].includes(mode);
+
+// Disabled Play buttons explain themselves in visible text (touch has no
+// tooltips): one line when every row shares the reason, otherwise one line per
+// reason, each referenced from the matching buttons with aria-describedby.
+function launchReasons(modes) {
+  const blocked = [...new Set(modes.filter(mode => !launchReady(mode)))];
+  const ids = new Map();
+  if (!blocked.length) return {ids};
+  const caption = el('caption', undefined, 'launch-note');
+  const every = blocked.length === 1 && modes.every(mode => mode === blocked[0]);
+  for (const mode of blocked) {
+    const id = 'launch-reason-' + mode;
+    ids.set(mode, id);
+    const line = el('span', (every ? 'Play unavailable · ' : 'Some games · Play unavailable · ') +
+      (launchMessages[mode] || 'Launch status unavailable.'));
+    line.id = id;
+    caption.append(line);
+  }
+  return {ids, caption};
 }
 
 function collectionResults(games, empty, params, state) {
@@ -390,19 +427,25 @@ async function browsePage(params, signal, scope) {
   const genres = home.genreDefinitions?.map(genre => [genre.id, genre.label]) ??
     Object.keys(home.genres).sort().map(genre => [genre, genre]);
   const currentCollection = home.collections?.find(item => item.id === params.get('collection'));
-  const clear = scope ? '/?view=' + scope : browseURL({});
+  const filterFields = scope ? ['system', 'genre', 'players'] : ['collection', 'system', 'genre', 'players'];
+  const active = filterFields.filter(field => params.get(field)).length;
+  // Clearing filters keeps the search text and sort order; the search box clears the query.
+  const clear = new URLSearchParams(scope ? {view: scope} : {view: 'browse'});
+  for (const field of ['q', 'sort']) if (params.get(field)) clear.set(field, params.get(field));
   if (!scope && home.collections?.length) {
     filters.append(select('Collection', 'collection',
       [['', 'All games'], ...home.collections.map(item => [item.id, item.label])], params));
   }
   filters.append(select('System', 'system', [['', 'All systems'], ...systems.map(s => [s, systemName(s)])], params),
     select('Genre', 'genre', [['', 'All genres'], ...genres], params),
-    select('Players', 'players', [['', 'Any'], ['solo', 'Single player'], ['multi', '2+ players'], ['unknown', 'Unknown']], params),
-    select('Sort', 'sort', [['', scope === 'history' ? 'Most recent' : currentCollection ? 'Collection order' : 'Title A–Z'], ['az', 'Title A–Z'], ['za', 'Title Z–A'], ['rating', 'Catalog rating'], ['players', 'Player count'], ['system', 'System'], ['genre', 'Genre'], ['year', 'Year']], params),
-    link('Clear filters', clear, 'secondary'));
-  const title = scope === 'history' ? 'Recently played' : scope === 'favorites' ? 'Cabinet favorites' :
+    select('Players', 'players', [['', 'Any'], ['solo', 'Single player'], ['multi', '2+ players'], ['unknown', 'Unknown']], params));
+  if (active) filters.append(link('Clear filters', '/?' + clear, 'secondary clear-filters'));
+  const sort = select('Sort', 'sort', [['', scope === 'history' ? 'Most recent' : currentCollection ? 'Collection order' : 'Title A–Z'], ['az', 'Title A–Z'], ['za', 'Title Z–A'], ['rating', 'Catalog rating'], ['players', 'Player count'], ['system', 'System'], ['genre', 'Genre'], ['year', 'Year']], params);
+  const name = scope === 'history' ? 'Recently played' : scope === 'favorites' ? 'Cabinet favorites' :
     currentCollection?.label ?? (params.has('collection') ? 'Collection unavailable' : 'Browse games');
-  content.append(el('h1', title));
+  const q = params.get('q')?.trim();
+  const title = !q ? name : scope || currentCollection ? name + ' matching “' + q + '”' : 'Results for “' + q + '”';
+  content.append(el('h1', title, 'page-title'));
   if (scope) {
     const available = scope === 'history' ? home.historyDataAvailable : home.favoriteDataAvailable;
     content.append(el('p', home.savedNative ? savedNativeNote() :
@@ -411,10 +454,30 @@ async function browsePage(params, signal, scope) {
       content.append(link('View previous browser favorites', '/?view=browser-favorites'));
     }
   }
-  content.append(filters, el('p', count(results.total) + ' games', 'muted'),
-    viewControls(), collectionResults(results.games, 'No games match these filters.', params, state));
+  content.append(filterBar(filters, active, sort), el('p', count(results.total) + ' games', 'muted result-count'),
+    collectionResults(results.games, 'No games match these filters.', params, state));
   if (results.pages > 1) content.append(pager(results.page, results.pages, params));
   return content;
+}
+
+// Phone filters collapse behind one summary so results start near the top;
+// wider screens always show them inline. The open state survives re-renders.
+const wideFilters = typeof matchMedia === 'function' ? matchMedia('(min-width: 651px)') : null;
+let filtersOpen = false;
+wideFilters?.addEventListener?.('change', event => {
+  if (event.matches) document.querySelectorAll('.filter-panel').forEach(panel => { panel.open = true; });
+});
+
+function filterBar(filters, active, sort) {
+  const bar = el('div', undefined, 'collection-bar');
+  const panel = el('details', undefined, 'filter-panel');
+  panel.append(el('summary', active ? 'Filters · ' + active + ' active' : 'Filters'), filters);
+  panel.open = Boolean(wideFilters?.matches || filtersOpen || !wideFilters);
+  panel.addEventListener('toggle', () => {
+    if (!wideFilters?.matches) filtersOpen = panel.open;
+  });
+  bar.append(panel, sort, viewControls());
+  return bar;
 }
 
 async function savedPage(view, params, signal) {
@@ -434,7 +497,7 @@ async function savedPage(view, params, signal) {
     ['za', 'Title Z–A'], ['system', 'System'], ['genre', 'Genre'], ['year', 'Year'], ['players', 'Player count']];
   const filters = el('div', undefined, 'filters');
   filters.append(select('Sort', 'sort', options, params), viewControls());
-  content.append(el('h1', title), el('p', note, 'muted'), filters,
+  content.append(el('h1', title, 'page-title'), el('p', note, 'muted'), filters,
     collectionResults(results.games, local ? 'Select the heart on a game to save it here.' : 'Nothing in this collection.', params, state));
   if (results.pages > 1) content.append(pager(results.page, results.pages, params));
   return content;
@@ -602,7 +665,11 @@ async function openLaunch(game) {
 function detailTabs(game) {
   const tabs = el('nav', undefined, 'tabs');
   tabs.setAttribute('aria-label', 'Game details');
-  const choices = [['overview', 'Overview'], ['controls', 'Controls'], ['moves', 'Special Moves'], ['manual', 'Manual']];
+  // Special Moves and Manual appear only when applicable; Overview says what is missing.
+  const choices = [['overview', 'Overview'], ['controls', 'Controls'],
+    ...(Array.isArray(game.guideLinks) ? [['guides', 'Guides']] : []),
+    ...(hasMoves(game) ? [['moves', 'Special Moves']] : []),
+    ...(hasManual(game) ? [['manual', 'Manual']] : [])];
   if (game.screenshot || game.video) choices.push(['screenshots', 'Screenshots']);
   if (game.cheats) choices.push(['cheats', 'Cheats']);
   const links = new Map();
@@ -613,6 +680,22 @@ function detailTabs(game) {
     tabs.append(tab);
   }
   return {tabs, links};
+}
+
+const hasMoves = game => Boolean(game.moves?.length || game.guide || verifiedGuides(game, 'moves').length);
+const hasManual = game => Boolean(game.nativeManual || game.localManual || game.manual ||
+  verifiedGuides(game, 'manual').length);
+
+// Scroll only the tab strip horizontally so the active tab is visible without
+// moving the page vertically (scrollIntoView could also scroll the window).
+function revealTab(tab) {
+  const strip = tab?.parentElement;
+  if (!strip || !(strip.scrollWidth > strip.clientWidth)) return;
+  const start = tab.offsetLeft;
+  const end = start + tab.offsetWidth;
+  const margin = 24;
+  if (start - margin < strip.scrollLeft) strip.scrollLeft = Math.max(0, start - margin);
+  else if (end + margin > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = end + margin - strip.clientWidth;
 }
 
 function selectDetailTab(view, params, scroll, restoreFocus = false) {
@@ -640,6 +723,7 @@ function selectDetailTab(view, params, scroll, restoreFocus = false) {
   panels.get(active).hidden = false;
   const selected = links.get(active);
   selected.setAttribute('aria-current', 'page');
+  revealTab(selected);
   if (restoreFocus) selected.focus({preventScroll: true});
   if (previous) window.scrollTo(0, scrolls.get(active) ?? scroll ?? 0);
 }
@@ -686,8 +770,117 @@ function nativeDocument(url, label) {
   return link;
 }
 
+// Optional game.guideLinks: [{title, url, provider, kind, language, status}].
+// Only "verified" (content reviewed) and "catalog-linked" (trusted title and
+// platform catalog match, page content not reviewed) with a safe public HTTPS
+// URL become clickable. Catalog-linked links stay in their own labelled group
+// and never stand in for verified moves or manuals on other tabs.
+const guideKinds = [
+  ['gameplay', 'How to play'], ['moves', 'Special moves'], ['tips', 'Tips & secrets'],
+  ['walkthrough', 'Walkthroughs'], ['manual', 'Original manuals'],
+];
+const guideStatusLabels = {
+  verified: 'Verified', 'catalog-linked': 'Catalog match · not content-reviewed',
+  candidate: 'Candidate · not verified', broken: 'Broken link',
+  ambiguous: 'Ambiguous match · not verified', unknown: 'Unverified',
+};
+const guideLinkable = new Set(['verified', 'catalog-linked']);
+const guideLimit = 60;
+const guideText = (value, limit) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
+const privateHost = /^(localhost|.*\.(localhost|local|lan|home|internal|home\.arpa|invalid|test|example))$/;
+
+function safeGuideURL(value) {
+  if (typeof value !== 'string' || value.length > 2048 || /[\s\x00-\x1f\x7f\\]/.test(value)) return '';
+  let url;
+  try { url = new URL(value); } catch { return ''; }
+  const host = url.hostname.toLowerCase();
+  if (url.protocol !== 'https:' || url.username || url.password || url.port) return '';
+  if (!host.includes('.') || host.startsWith('[') || /^[0-9.]+$/.test(host) || privateHost.test(host)) return '';
+  // Reject links that carry another destination, a common open-redirect pattern.
+  if (/(https?:|%3a%2f%2f|\/\/)/i.test(url.search + url.hash)) return '';
+  return url.href;
+}
+
+function guideEntries(game) {
+  if (!Array.isArray(game.guideLinks)) return [];
+  const kinds = new Set(guideKinds.map(([kind]) => kind));
+  return game.guideLinks.slice(0, guideLimit).flatMap(entry => {
+    if (!entry || typeof entry !== 'object' || !kinds.has(entry.kind)) return [];
+    const title = guideText(entry.title, 160);
+    if (!title) return [];
+    const status = Object.hasOwn(guideStatusLabels, entry.status) ? entry.status : 'unknown';
+    const href = guideLinkable.has(status) ? safeGuideURL(entry.url) : '';
+    return [{title, kind: entry.kind, status, href, provider: guideText(entry.provider, 80),
+      language: guideText(entry.language, 16).toLowerCase(), blocked: guideLinkable.has(status) && !href}];
+  });
+}
+
+function guideItem(entry) {
+  const item = el('li');
+  const language = entry.language && entry.language !== 'en' ? 'Language: ' + entry.language : '';
+  if (entry.href) {
+    const catalog = entry.status === 'catalog-linked';
+    const anchor = el('a', entry.title, 'guide-link');
+    anchor.href = entry.href;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer external';
+    anchor.referrerPolicy = 'no-referrer';
+    anchor.setAttribute('aria-label', entry.title + (catalog ? ' (catalog match, not content-reviewed; ' : ' (')
+      + 'opens external site in a new tab)');
+    item.append(anchor, el('small', [entry.provider, new URL(entry.href).hostname, language,
+      catalog ? guideStatusLabels[entry.status] : '', 'External site'].filter(Boolean).join(' · '), 'evidence'));
+  } else {
+    item.append(el('span', entry.title), el('small', [entry.provider,
+      entry.blocked ? 'Link blocked · not a safe public HTTPS address' : guideStatusLabels[entry.status],
+      language].filter(Boolean).join(' · '), 'evidence'));
+  }
+  return item;
+}
+
+function guideList(entries) {
+  const list = el('ul', undefined, 'guide-links');
+  entries.forEach(entry => list.append(guideItem(entry)));
+  return list;
+}
+
+function verifiedGuides(game, kind) {
+  return guideEntries(game).filter(entry => entry.kind === kind && entry.href && entry.status === 'verified');
+}
+
+function guidesPanel(game) {
+  const section = el('section', undefined, 'detail-block guides');
+  section.append(el('h2', 'Game guides'));
+  const entries = guideEntries(game);
+  const usable = entries.filter(entry => entry.href && entry.status === 'verified');
+  const catalog = entries.filter(entry => entry.href && entry.status === 'catalog-linked');
+  section.append(el('p', usable.length
+    ? 'Verified links to external guide sites. They open in a new tab. Recalbox content and cabinet controls on this page come first.'
+    : catalog.length ? 'No reviewed guide links for this game yet. Catalog matches are listed below.'
+      : 'No verified guide links for this game yet.', 'muted'));
+  for (const [kind, label] of guideKinds) {
+    const group = usable.filter(entry => entry.kind === kind);
+    if (group.length) section.append(el('h3', label), guideList(group));
+  }
+  if (catalog.length) {
+    const group = el('div', undefined, 'guide-catalog');
+    group.append(el('h3', 'Catalog matches · not content-reviewed'),
+      el('p', 'A public catalog links these pages to this title and platform. Nobody has reviewed the pages yet, '
+        + 'so check that they fit this edition.', 'muted'), guideList(catalog));
+    section.append(group);
+  }
+  const pending = entries.filter(entry => !entry.href);
+  if (pending.length) {
+    const details = el('details', undefined, 'guide-pending');
+    details.append(el('summary', 'Unverified or unavailable links (' + pending.length + ')'),
+      el('p', 'These are not opened from here until a link is verified.', 'muted'), guideList(pending));
+    section.append(details);
+  }
+  return section;
+}
+
 function extraDetail(game, active) {
   if (active === 'controls') return controls(game);
+  if (active === 'guides') return guidesPanel(game);
   if (active === 'overview') {
     const section = el('section', undefined, 'detail-block overview');
     section.append(el('h2', 'Overview'),
@@ -696,6 +889,10 @@ function extraDetail(game, active) {
     if (game.artCredit) section.append(el('small', 'Artwork · ' + game.artCredit, 'evidence'));
     section.append(tips(game), game.nativeTips ? nativeDocument(game.nativeTips, 'Open Recalbox Tips & Tricks')
       : el('p', 'No approved Recalbox Tips & Tricks available.', 'muted'));
+    const missing = [hasMoves(game) ? '' : 'special moves guide', hasManual(game) ? '' : 'manual'].filter(Boolean);
+    if (missing.length) {
+      section.append(el('p', 'No matched ' + missing.join(' or ') + ' available for this game yet.', 'muted availability'));
+    }
     return section;
   }
   if (active === 'screenshots') {
@@ -741,7 +938,10 @@ function extraDetail(game, active) {
       full.target = '_blank';
       full.rel = 'noopener';
       section.append(full);
-    } else if (!game.moves.length) section.append(el('p', 'No matched special moves guide available.', 'muted'));
+    }
+    const external = verifiedGuides(game, 'moves');
+    if (external.length) section.append(el('h3', 'External move guides'), guideList(external));
+    else if (!game.guide && !game.moves.length) section.append(el('p', 'No matched special moves guide available.', 'muted'));
   } else if (active === 'cheats' && game.cheats) {
     const cheat = game.cheats;
     section.append(el('h2', 'Cheats'),
@@ -780,7 +980,12 @@ function extraDetail(game, active) {
       manual.target = '_blank';
       manual.rel = 'noopener noreferrer';
       section.append(manual, el('p', 'Arcade edition source. Exact ROM revision coverage is unconfirmed.', 'evidence'));
-    } else if (!game.localManual && !game.nativeManual) section.append(el('p', 'No matched manual available.', 'muted'));
+    }
+    const external = verifiedGuides(game, 'manual');
+    if (external.length) section.append(el('h3', 'External manuals'), guideList(external));
+    else if (!game.manual && !game.localManual && !game.nativeManual) {
+      section.append(el('p', 'No matched manual available.', 'muted'));
+    }
   }
   return section;
 }
@@ -809,11 +1014,15 @@ async function detailPage(id, params, signal) {
   const actions = el('div', undefined, 'actions');
   const play = button('Play on Arcade', () => openLaunch(game), 'primary');
   const launchState = gameLaunchState(game, status);
-  play.disabled = !['mock-ready', 'pilot-ready', 'native-ready'].includes(launchState);
-  actions.append(play, favoriteButton(game, false));
+  play.disabled = !launchReady(launchState);
+  const reason = el('p', launchMessages[launchState] || 'Launch status unavailable.', 'evidence');
+  reason.id = 'launch-reason-detail';
+  if (play.disabled) play.setAttribute('aria-describedby', reason.id);
+  actions.append(play);
+  const favorite = favoriteButton(game, false);
+  if (favorite) actions.append(favorite);
   if (game.lastPlayed) copy.append(el('p', 'Last played · ' + readableDate(game.lastPlayed), 'muted'));
-  copy.append(el('p', metadata.join(' · '), 'muted'), actions,
-    el('p', launchMessages[launchState] || 'Launch status unavailable.', 'evidence'));
+  copy.append(el('p', metadata.join(' · '), 'muted'), actions, reason);
   const {tabs, links} = detailTabs(game);
   const panel = el('div', undefined, 'detail-panels');
   // Keep previously visited panels mounted so inputs and media survive navigation.
@@ -948,8 +1157,9 @@ async function updatesPage(signal) {
 }
 
 const sourceSettings = [
-  ['/settings/manual-sources', 'Manual Sources', 'manual',
-    'Recalbox owns native manual scraping. Manage supplemental searches in Manual Sources.'],
+  // The path and 'manual' capability are unchanged for compatibility; only the label is renamed.
+  ['/settings/manual-sources', 'Guide Sources', 'manual',
+    'Recalbox owns native manual scraping. Manage supplemental searches in Guide Sources.'],
   ['/settings/cheat-sources', 'Cheat Sources', 'cheat',
     'Recalbox and RetroArch own native cheats. Manage supplemental searches in Cheat Sources.'],
 ];
@@ -975,6 +1185,41 @@ function addSourceSettings(content) {
   content.querySelector('h1').after(links);
 }
 
+// Exactly one primary navigation link is current: SPA links match path and
+// view; the server-rendered /settings link matches only the settings views.
+function navCurrent(href, pathname, view) {
+  const url = new URL(href, 'http://local');
+  if (pathname.startsWith('/game/')) return false;
+  if (url.pathname === '/settings') return view === 'settings';
+  return url.pathname === pathname && url.searchParams.get('view') === view;
+}
+
+let loadingTimer;
+const loadingDelay = 250;
+
+function errorPage(view, error, params) {
+  const settings = view === 'settings';
+  const missing = error.message === 'not-found';
+  const onGame = location.pathname.startsWith('/game/');
+  const title = settings ? 'Application Updates unavailable' : missing && onGame ? 'Game unavailable'
+    : missing ? 'Page unavailable' : 'Library unavailable';
+  const reason = missing && onGame ? 'This game is not in the current cabinet library. Recalbox may have removed or renamed it.'
+    : missing ? 'This page is not in the current cabinet library.'
+    : 'The cabinet did not respond. Check that it is switched on and connected, then try again.';
+  const content = document.createDocumentFragment();
+  const destination = onGame ? history.state?.library || browseURL({}) : '/';
+  const atHome = location.pathname === '/' && !params.get('view');
+  if (!atHome) {
+    const back = link(onGame ? '← Back to library' : '← Home', destination, 'return');
+    if (onGame) back.dataset.scroll = String(history.state?.libraryScroll || 0);
+    content.append(back);
+  }
+  content.append(el('h1', title, 'page-title'), el('p', reason, 'muted error-reason'));
+  // A missing game or page will not reappear on retry; only offer it for transient failures.
+  if (!missing) content.append(button('Try again', () => render(true)));
+  return content;
+}
+
 async function render(focus = false, scroll = 0) {
   const current = ++generation;
   detailView = undefined;
@@ -987,11 +1232,15 @@ async function render(focus = false, scroll = 0) {
   const detail = location.pathname.startsWith('/game/') ? location.pathname.slice(6) : '';
   query.value = params.get('q') || '';
   document.querySelectorAll('nav[aria-label="Library"] a').forEach(anchor => {
-    const active = !detail && new URL(anchor.href).searchParams.get('view') === view;
-    if (active) anchor.setAttribute('aria-current', 'page');
+    if (navCurrent(anchor.href, location.pathname, view)) anchor.setAttribute('aria-current', 'page');
     else anchor.removeAttribute('aria-current');
   });
   main.setAttribute('aria-busy', 'true');
+  // Dim stale content only when loading is noticeably slow, to discourage repeat taps.
+  clearTimeout(loadingTimer);
+  loadingTimer = setTimeout(() => {
+    if (current === generation) main.classList.add('loading');
+  }, loadingDelay);
   try {
     if (!home && view !== 'settings') {
       const result = await api('/api/home', {signal});
@@ -1014,21 +1263,25 @@ async function render(focus = false, scroll = 0) {
       ? document.activeElement.parentElement.firstChild.textContent : '';
     detailView = viewModel;
     main.replaceChildren(content);
+    if (detailView) revealTab(detailView.links.get(detailView.active));
     document.title = main.querySelector('h1').textContent + ' · Arcade Companion';
     if (focus) {
       main.focus();
       window.scrollTo(0, scroll);
     } else if (focusedLabel) {
-      [...main.querySelectorAll('.filters label')].find(label => label.firstChild.textContent === focusedLabel)
-        ?.querySelector('select').focus();
+      [...main.querySelectorAll('label')].find(label => label.firstChild.textContent === focusedLabel)
+        ?.querySelector('select')?.focus();
     }
   } catch (error) {
     if (error.name === 'AbortError' || current !== generation) return;
-    main.replaceChildren(el('h1', view === 'settings' ? 'Application Updates unavailable'
-      : error.message === 'not-found' ? 'Game unavailable' : 'Library unavailable'),
-      button('Try again', () => render(true)));
+    main.replaceChildren(errorPage(view, error, params));
+    document.title = main.querySelector('h1').textContent + ' · Arcade Companion';
   } finally {
-    if (current === generation) main.setAttribute('aria-busy', 'false');
+    if (current === generation) {
+      clearTimeout(loadingTimer);
+      main.classList.remove('loading');
+      main.setAttribute('aria-busy', 'false');
+    }
   }
 }
 
@@ -1038,8 +1291,14 @@ function navigate(destination, focus = true, scroll = 0) {
   const library = target.pathname.startsWith('/game/') ?
     (inDetail ? history.state?.library : location.pathname + location.search) : undefined;
   const libraryScroll = library ? (inDetail ? history.state?.libraryScroll : window.scrollY) : undefined;
-  history.replaceState({...history.state, scroll: window.scrollY}, '', location.href);
-  history.pushState({library, libraryScroll}, '', target);
+  if (inDetail && target.pathname === location.pathname) {
+    // Switching tabs on the same game replaces the entry: the URL stays
+    // shareable and one Back returns to the library.
+    history.replaceState({...history.state, library, libraryScroll}, '', target);
+  } else {
+    history.replaceState({...history.state, scroll: window.scrollY}, '', location.href);
+    history.pushState({library, libraryScroll}, '', target);
+  }
   if (!reuseDetailTab(undefined, focus)) render(focus, scroll);
 }
 

@@ -326,7 +326,7 @@
       "writes": {
         "png": "Creates the parent if needed and atomically replaces the PNG using a sibling temporary file.",
         "lock": "Supervisor opens lcd/supervisor.lock and takes a nonblocking exclusive advisory lock.",
-        "heartbeat": "Atomically replaces JSON in an existing private parent directory, at most once every five seconds. Reads /proc/sys/kernel/random/boot_id and the monitor PID stat for identity."
+        "heartbeat": "Atomically replaces JSON in an existing private parent directory every five seconds. The first healthy report can publish ahead of that cadence. Reads /proc/sys/kernel/random/boot_id and the monitor PID stat for identity."
       }
     },
     {

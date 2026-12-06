@@ -28,15 +28,22 @@ class Heartbeat:
                          'start_ticks': start_ticks(proc / str(pid))}
         self.due = 0
         self.write_error = False
+        self.reported_ready = False
 
     def update(self, service, subscriber_alive):
         now = monotonic()
-        if now < self.due:
+        frame_pending = service.pending is not None
+        ready = (subscriber_alive and service.connected and not frame_pending
+                 and service.last_error is None)
+        # The first regular sample may precede the debounced startup frame.
+        # Publish readiness once as soon as that frame has been sent.
+        first_ready = ready and not self.reported_ready and not self.write_error
+        if now < self.due and not first_ready:
             return
         self.due = now + INTERVAL
         report = {**self.identity, 'monotonic_seconds': now,
                   'subscriber_alive': subscriber_alive, 'mode': service.state.mode,
-                  'png_connected': service.connected, 'frame_pending': service.pending is not None,
+                  'png_connected': service.connected, 'frame_pending': frame_pending,
                   'output_error': service.last_error}
         if hasattr(getattr(service, 'display', None), 'usb_health'):
             report['usb'] = service.display.usb_health()
@@ -47,6 +54,7 @@ class Heartbeat:
                 json.dump(report, stream)
             scratch.replace(self.path)
             self.write_error = False
+            self.reported_ready = self.reported_ready or ready
         except OSError as error:
             if not self.write_error:
                 print(f'Health publication failed: {error}', file=sys.stderr, flush=True)

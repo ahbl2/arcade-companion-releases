@@ -15,6 +15,7 @@ import sqlite3
 import ssl
 import stat
 import time
+import unicodedata
 from collections import defaultdict
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
@@ -38,7 +39,7 @@ from native_documents import has_headroom, native_generation
 from document_manager import Paused
 from native_inventory import (FixtureInventory, InstalledGamelist, Inventory, document_witness_current,
                               installed_document_inventory)
-from provider_replay import pinned_bytes, safe_parts, sibling
+from provider_replay import guide_url, native_guide_urls, pinned_bytes, safe_parts, sibling
 from shared_media import file_stamp, signature
 from persistent_state import mount_id, open_directory, verify_mount
 
@@ -567,6 +568,7 @@ def selected_items(kind, row, providers):
             and (not provider['systems'] or row['system'] in provider['systems'])
             for item in row['items']
             if provider_id(kind, item) == provider['id'] and (not provider['language']
+                                                               or provider['language'] == 'any'
                                                                or item.get('language') == provider['language'])]
 
 
@@ -644,7 +646,13 @@ RETROKIT_SYSTEMS = {system: system for system in (
     'mastersystem', 'gamegear', 'segacd', 'saturn', 'dreamcast', 'pcengine',
     'atari2600', 'atari5200', 'atari7800', 'atarilynx', 'atarijaguar',
 )}
-RETROKIT_SYSTEMS.update(fbneo='arcade', mame='arcade')
+RETROKIT_SYSTEMS.update(
+    fbneo='arcade', mame='arcade', neogeo='arcade', lynx='atarilynx',
+    pcenginecd='pce-cd', sg1000='sg-1000', colecovision='coleco', gw='gameandwatch',
+    **{system: system for system in ('3do', 'c64', 'channelf', 'daphne', 'intellivision', 'neogeocd',
+                                    'ngp', 'ngpc', 'pokemini', 'sega32x', 'supergrafx', 'tic80',
+                                    'vectrex', 'videopac', 'wonderswan', 'wonderswancolor')},
+)
 RETROKIT_LANGUAGE = re.compile(r'[a-z]{2,3}(?:-[a-z]{2})?')
 
 
@@ -667,6 +675,50 @@ def parse_sources(raw, pin):
             continue
         by_name[name].add((languages, source))
     return by_name
+
+
+def discovery_key(name):
+    """Normalize title spelling and trailing edition tags for review leads only."""
+    name = re.sub(r'(?:\s+\((?:(?:USA|Europe|Japan|World|Asia|Australia|Korea|Brazil|Canada|France|'
+                  r'Germany|Spain|Italy|UK)(?:, [A-Za-z ]+)*|(?:Rev|Ver|Version) [^()]+)\))+$',
+                  '', name, flags=re.IGNORECASE)
+    return ' '.join(re.findall(r'[^\W_]+', unicodedata.normalize('NFKC', name).casefold()))
+
+
+def candidate_names(target, detail):
+    aliases = detail.get('aliases', ())
+    if not isinstance(aliases, (list, tuple)):
+        aliases = ()
+    names = (detail.get('title'), Path(target[1]).stem, *aliases[:8])
+    return tuple(dict.fromkeys(name for name in names
+                               if field(name, 200) and discovery_key(name)))[:4]
+
+
+def name_index(names):
+    index = defaultdict(set)
+    for name in names:
+        if key := discovery_key(name):
+            index[key].add(name)
+    return index
+
+
+def matching_names(index, names):
+    return set().union(*(index.get(discovery_key(name), ()) for name in names))
+
+
+def cheat_candidates(path):
+    data = read_json(path, INDEX_LIMIT)
+    if (not isinstance(data, dict) or set(data) != {'commit', 'systems'}
+            or not isinstance(data['commit'], str) or not re.fullmatch(r'[0-9a-f]{40}', data['commit'])
+            or not isinstance(data['systems'], dict) or len(data['systems']) > 100):
+        raise ValueError('Invalid Libretro candidate index')
+    result = {}
+    for system, names in data['systems'].items():
+        if (not re.fullmatch(r'[a-z0-9_-]{1,40}', system) or not isinstance(names, list)
+                or not names or not all(field(name, 240) for name in names)):
+            raise ValueError('Invalid Libretro candidate system')
+        result[system] = name_index(names)
+    return result
 
 
 def approved_item(kind, item):
@@ -706,7 +758,7 @@ def select_libretro(row, matches, providers):
     for provider in providers:
         exact = [member for member in matches
                  if provider['id'] == provider_id('cheat', member)
-                 and (not provider['language'] or provider['language'] == member.get('language'))
+                 and (provider['language'] in (None, 'any', member.get('language')))
                  and isinstance(member.get('compatibility'), dict)
                  and cheat_identity(member['compatibility']) == active]
         if len(exact) > 1:
@@ -992,7 +1044,7 @@ class OwnerStage:
 
 class Scrapers:
     def __init__(self, root, view, key, activity, *, fetch=open_item, clock=time.monotonic,
-                 now=time.time, use_registry=False, quiet_seconds=1.0, storage=None):
+                 now=time.time, use_registry=False, quiet_seconds=1.0, storage=None, guide_index=None):
         self.root = root
         self.use_registry = use_registry
         self.quiet_seconds = quiet_seconds
@@ -1003,7 +1055,7 @@ class Scrapers:
         self.fetch, self.clock, self.now = fetch, clock, now
         self.stop = Event()
         self.thread = Thread(target=self.run, name='installed-scrapers', daemon=True)
-        self.gamelist = InstalledGamelist()
+        self.gamelists = {kind: InstalledGamelist() for kind in KINDS}
         self.cycles = {}
         self.hashes = {}
         self.next_request = 0
@@ -1015,6 +1067,7 @@ class Scrapers:
         self.turn = 0
         self.witness = None
         self.quiet_since = 0
+        self.guides = GuideDiscovery(self, guide_index) if guide_index is not None else None
 
     @contextmanager
     def database(self):
@@ -1039,12 +1092,20 @@ class Scrapers:
         if not force and self.clock() < self.report_after.get(kind, 0):
             return
         report = {'state': state, 'library': len(self.view()[0].targets)}
+        if cycle is None and self.use_registry:
+            report.update(accounting=1, total=report['library'], checked=0, searched=0,
+                          pending=report['library'], retrying=0, outcomes={})
         if cycle is not None:
-            report.update(checked=cycle['position'], total=len(cycle['targets']), history=cycle['history'],
+            report.update(library=len(cycle['catalog'].targets), checked=cycle['position'], total=len(cycle['targets']), history=cycle['history'],
                           outcomes=cycle['outcomes'], completedRequest=cycle['completed'],
                           downloadedBytes=cycle['bytes'], lastSuccess=cycle['lastSuccess'],
                           current=cycle['current'], source=cycle['source'], activity=cycle['activity'],
-                          index=cycle['indexStatus'])
+                          index=cycle['indexStatus'], accounting=1, searched=cycle['searched'],
+                          pending=len(cycle['targets']) - cycle['position'] - int(bool(cycle['retries'])),
+                          retrying=int(bool(cycle['retries'])), reasons=cycle['reasons'],
+                          readiness=cycle['readiness'])
+        if kind == 'manual' and self.guides is not None:
+            report['guideDiscovery'] = self.guides.progress()
         encoded = json.dumps(report)
         while len(encoded.encode()) > 8192 and report.get('history'):
             report['history'] = report['history'][1:]
@@ -1072,6 +1133,19 @@ class Scrapers:
             except (OSError, ValueError, TypeError, AttributeError, KeyError, sqlite3.Error):
                 # A bad mount or unavailable Settings worker must leave the library running.
                 pass
+            if self.guides is not None:
+                previous = self.guides.progress()
+                try:
+                    self.guides.tick()
+                except (Pause, OSError, ValueError, sqlite3.Error):
+                    pass
+                if self.guides.progress() != previous:
+                    if 'manual' in self.pending_reports:
+                        state, cycle = self.pending_reports['manual']
+                    else:
+                        state = json.loads(self.last_report.get('manual', '{}')).get('state', 'queued')
+                        cycle = self.cycles.get('manual')
+                    self.progress('manual', state, cycle)
             self.stop.wait(0.25)
 
     def guard(self):
@@ -1096,25 +1170,31 @@ class Scrapers:
         return witness
 
     def start_cycle(self, kind, control, previous):
+        stamp = self.source_stamp(kind)
+        members = {}
+        invalid_approvals = invalid_providers = False
         try:
-            stamp = self.source_stamp(kind)
-            members = {}
             approvals = source_index(kind, self.root / (kind + '-sources.json'), members)
-            providers = (read_json(self.root / (kind + '-providers.json'), 131072)
-                         if self.use_registry and stamp[1] is not None else ([] if self.use_registry else None))
-            if stamp != self.source_stamp(kind):
-                raise ValueError('Sources changed while reading')
-            has_approvals = bool(approvals)
+        except (ValueError, OSError, TypeError, KeyError, AttributeError):
+            approvals, members = {}, {}
+            invalid_approvals = True
+        try:
+            providers = None
+            if self.use_registry:
+                providers = read_json(self.root / (kind + '-providers.json'), 131072) if stamp[1] else []
+                if (not isinstance(providers, list) or any(
+                        not isinstance(provider, dict)
+                        or set(provider) != {'id', 'url', 'adapter', 'systems', 'language', 'rate_limit'}
+                        or not isinstance(provider['systems'], list) for provider in providers)):
+                    raise ValueError('Invalid provider export')
             index = {target: {**row, 'items': items}
                      for target, row in approvals.items() if (items := selected_items(kind, row, providers))}
         except (ValueError, OSError, TypeError, KeyError, AttributeError):
-            stamp = self.source_stamp(kind)
-            index = approvals = members = {}
-            providers = []
-            state = 'invalid approved source index'
-        else:
-            state = ('queued' if index else 'waiting for enabled approved sources' if has_approvals
-                     else 'waiting for enabled source')
+            providers, index = [], {}
+            invalid_providers = True
+        if stamp != self.source_stamp(kind):
+            raise Pause('scraper settings changed')
+        state = 'queued' if index or providers else 'waiting for enabled source'
         catalog = self.view()[0]
         history = previous['history'] if previous else []
         completed = previous['completed'] if previous else ''
@@ -1127,68 +1207,33 @@ class Scrapers:
                 last_success = saved.get('lastSuccess')
             except (OSError, ValueError, AttributeError):
                 pass
-        # Include objects introduced by the live gamelist before the saved catalog is refreshed.
-        existing = {target: game for game, target in catalog.targets.items()}
-        discovery = {}
-        if kind == 'manual':
-            for game, target in catalog.targets.items():
-                if target in index:
-                    continue
-                detail = getattr(catalog, 'games', {}).get(game, {})
-                title = detail.get('title') if isinstance(detail, dict) else None
-                edition = manual_edition(target, title)
-                eligible = [provider for provider in providers or ()
-                            if provider.get('adapter') == 'archive-api'
-                            and provider.get('url') == 'https://archive.org/details/arcademanuals'
-                            and (not provider['systems'] or target[0] in provider['systems'])]
-                candidates = [provider for provider in providers or ()
-                              if target[0] in RETROKIT_SYSTEMS and provider['adapter'] == 'retrokit-metadata' and provider['url'] == RETROKIT_URL
-                              and (not provider['systems'] or target[0] in provider['systems'])]
-                if (edition and eligible) or (field(title, 240) and candidates):
-                    discovery[target] = edition, eligible if edition else [], candidates, title
-        else:
-            for game, target in catalog.targets.items():
-                if target in index:
-                    continue
-                row = approvals.get(target)
-                edition = row['edition'] if row else Path(target[1]).stem
-                eligible = [p for p in providers or ()
-                            if p['url'] == LIBRETRO_URL and p['adapter'] in ('cheat-reference', 'libretro-snapshot')
-                            and (not p['systems'] or target[0] in p['systems'])]
-                if not eligible:
-                    continue
-                matches = members.get((target[0], edition), [])
-                if matches:
-                    selected, state = select_libretro(row, matches, eligible)
-                    if selected:
-                        index[target] = selected
-                    else:
-                        member = matches[0]['member'] if len(matches) == 1 else f'{len(matches)} members'
-                        discovery[target] = (state + ' · ' + edition[:80] + ' · ' + member[:90], eligible[0]['id'])
-                elif row:
-                    discovery[target] = ('No exact Libretro metadata match · ' + edition[:120], eligible[0]['id'])
-        if discovery or index:
-            state = 'queued'
-        elif providers and not index:
-            state = ('no exact native editions for Archive' if kind == 'manual'
-                     else 'waiting for licensed source and exact runtime evidence')
-        targets = [(existing.get(target) or opaque_id(self.key, target[1]), target)
-                   for target in sorted(index.keys() | discovery.keys())]
-        if state == 'invalid approved source index':
-            index_status = 'Invalid approved source data'
-        elif stamp[0] is None and kind == 'cheat':
+        # The installed catalog is the reporting universe. Standalone reviewed
+        # imports retain support for a fresh gamelist entry ahead of its cache.
+        targets = sorted(catalog.targets.items(), key=lambda item: (item[1] not in approvals, item[1]))
+        if not self.use_registry:
+            cached = set(catalog.targets.values())
+            targets.extend((opaque_id(self.key, target[1]), target) for target in index.keys() - cached)
+            targets.sort(key=lambda item: item[1])
+        if invalid_providers:
+            index_status = 'Provider settings unavailable'
+        elif invalid_approvals:
+            index_status = 'Invalid approved source data. Metadata discovery can continue.'
+        elif stamp[0] is None and kind == 'cheat' and stamp[-1] is None:
             index_status = 'Libretro source index missing'
-        elif stamp[0] is None:
+        elif stamp[0] is None and kind == 'manual':
             index_status = 'No prepared manual index. Internet Archive can search directly.'
-        elif kind == 'cheat' and not members:
-            index_status = 'No Libretro members in prepared index'
+        elif kind == 'cheat':
+            index_status = 'Libretro candidate index available for validation' if stamp[-1] is not None else 'Reviewed records only'
         else:
             index_status = 'Prepared source index loaded'
         if kind == 'manual' and any(p.get('adapter') == 'retrokit-metadata' for p in providers or ()):
             if stamp[-1] is None:
                 index_status += ' RetroKit source index missing.'
-        cycle = {'retryAt': 0, 'retries': 0, 'catalog': catalog, 'targets': targets, 'index': index, 'position': 0,
-                 'request': control['request'], 'completed': completed, 'discovery': discovery,
+        cycle = {'retryAt': 0, 'retries': 0, 'archiveRetryAt': 0, 'catalog': catalog, 'targets': targets, 'index': index, 'position': 0,
+                 'request': control['request'], 'completed': completed, 'providers': providers,
+                 'approvals': approvals, 'members': members, 'cheatCandidates': None,
+                 'invalidApprovals': invalid_approvals, 'invalidProviders': invalid_providers,
+                 'searched': 0, 'didSearch': False, 'reasons': {}, 'readiness': {},
                  'manual': control['request'] != completed, 'sourceStamp': stamp,
                  'next': self.clock() + CYCLE_SECONDS, 'history': history, 'state': state, 'outcomes': {},
                  'retrokit': None, 'indexStatus': index_status, 'current': '', 'source': '',
@@ -1206,6 +1251,8 @@ class Scrapers:
             names.append(kind + '-providers.json')
             if kind == 'manual':
                 names.append('retrokit-sources.json')
+            else:
+                names.append('cheat-candidates.json')
         for name in names:
             try:
                 stamps.append(list(file_stamp((self.root / name).stat())))
@@ -1223,9 +1270,6 @@ class Scrapers:
             control = self.control(kind)
             cycle = self.cycles.get(kind)
             changed = control['request'] != (cycle['request'] if cycle else '')
-            if cycle is None and not control['automatic'] and changed:
-                cycle = self.start_cycle(kind, control, None)
-                changed = False
             if not changed and not control['automatic'] and not (cycle and cycle['manual']):
                 if cycle is None or cycle['state'] != 'automatic off':
                     if cycle:
@@ -1236,7 +1280,12 @@ class Scrapers:
                     or cycle['sourceStamp'] != self.source_stamp(kind)
                     or cycle['state'] == 'automatic off'
                     or cycle['position'] >= len(cycle['targets']) and self.clock() >= cycle['next']):
-                cycle = self.start_cycle(kind, control, cycle)
+                try:
+                    self.guard()
+                    cycle = self.start_cycle(kind, control, cycle)
+                except Pause as error:
+                    self.progress(kind, str(error), cycle)
+                    continue
             if cycle['position'] >= len(cycle['targets']):
                 cycle['manual'] = False
                 continue
@@ -1266,7 +1315,7 @@ class Scrapers:
                     nonlocal last
                     if kind in self.pending_reports:
                         self.progress(kind, *self.pending_reports[kind])
-                    if self.stop.is_set() or self.view() is not view:
+                    if self.stop.is_set() or self.view() is not view or view[0] is not cycle['catalog']:
                         raise Pause('work interrupted')
                     if self.clock() - start >= WORK_DEADLINE:
                         raise ProviderFailure('Scraper work deadline exceeded', transient=True)
@@ -1280,22 +1329,15 @@ class Scrapers:
                             raise Pause('scraper settings changed')
                         last = self.clock()
 
-                if row is None:
-                    if kind == 'manual':
-                        result = self.discover_manual(game, target, cycle, check)
-                    else:
-                        result, cycle['source'] = cycle['discovery'][target]
-                        check(True)
-                else:
-                    result = self.process(kind, game, target, row, cycle['catalog'], check, source_stamp)
+                result = self.discover(kind, game, target, row, cycle, check)
             except Pause as error:
                 cycle.update(state=str(error), activity='')
                 self.progress(kind, str(error), cycle)
                 return
             except ProviderFailure as error:
                 result = str(error)
-                if error.transient:
-                    cycle['retries'] = min(7, cycle['retries'] + 1)
+                if error.transient and cycle['retries'] < 3:
+                    cycle['retries'] += 1
                     delay = max(error.delay, min(900, 5 * 2 ** (cycle['retries'] - 1)))
                     result += f' · retry in {delay} s'
                     cycle.update(retryAt=self.clock() + delay, state=result)
@@ -1312,9 +1354,14 @@ class Scrapers:
                 result = 'Scraper data invalid'
             cycle.update(retries=0, retryAt=0)
             cycle['position'] += 1
+            cycle['searched'] += int(cycle['didSearch'])
+            cycle['didSearch'] = False
             outcome = result.split(' · ', 1)[0]
             category = self.outcome_category(outcome)
             cycle['outcomes'][category] = cycle['outcomes'].get(category, 0) + 1
+            if category in ('deferred', 'unsupported', 'skipped', 'candidate'):
+                reason = outcome if len(cycle['reasons']) < 24 or outcome in cycle['reasons'] else 'Other reasons'
+                cycle['reasons'][reason] = cycle['reasons'].get(reason, 0) + 1
             self.add_event(cycle, result)
             if cycle['position'] == len(cycle['targets']):
                 cycle['manual'] = False
@@ -1343,9 +1390,13 @@ class Scrapers:
             return 'no match'
         if (outcome.startswith(('Provider ', 'Identity ', 'Scraper ', 'Native inventory '))
                 or outcome in ('unavailable', 'retry scheduled', 'RetroKit metadata unavailable',
-                               'Archive results exceeded review limit')):
-            return 'error'
-        return 'blocked'
+                               'Archive results exceeded review limit', 'Libretro metadata unavailable')):
+            return 'deferred'
+        if outcome.startswith(('No supported', 'No approved')):
+            return 'unsupported'
+        if 'candidate' in outcome.lower() or outcome.lower().startswith('ambiguous'):
+            return 'candidate'
+        return 'deferred'
 
     def report_source(self, kind, provider):
         cycle = self.cycles.get(kind)
@@ -1360,7 +1411,7 @@ class Scrapers:
         check(True)
         self.next_request = self.clock() + interval
 
-    def network_chunks(self, url, check, limit, *, size=None):
+    def network_chunks(self, url, check, limit, *, size=None, fetch=None):
         # The background reader owns the connection only. The admitted worker
         # checks activity while waiting and is the sole writer of scraper state.
         check(True)
@@ -1384,7 +1435,7 @@ class Scrapers:
 
         def read():
             try:
-                with self.fetch(url) as response:
+                with (fetch or self.fetch)(url) as response:
                     if response.status != 200:
                         raise HTTPError(url, response.status, '', response.headers, None)
                     if (response.headers.get('Content-Encoding', 'identity') != 'identity'
@@ -1451,76 +1502,179 @@ class Scrapers:
             pin = record['sha256']
             raw = pinned_bytes(path, pin, min(remaining, 1024 * 1024))
             remaining -= len(raw)
-            sources[system] = parse_sources(raw, pin)
+            rows = parse_sources(raw, pin)
+            sources[system] = rows, name_index(rows)
         check(True)
         return sources
 
-    def retrokit_candidate(self, target, edition, title, providers, sources):
-        if not providers or target[0] not in RETROKIT_SYSTEMS:
-            return None
-        rows = (sources or {}).get(RETROKIT_SYSTEMS[target[0]])
-        if rows is None:
-            return 'RetroKit metadata unavailable'
-        name = edition if edition in rows else title
-        matches = {(languages, url) for languages, url in rows.get(name, ())
-                   if any(not provider['language'] or provider['language'] in languages for provider in providers)}
-        if not matches:
-            return 'No exact RetroKit name and language match'
-        if len(matches) > 1:
-            state = 'RetroKit ambiguous candidates'
-        elif name != edition:
-            state = 'RetroKit title candidate · edition unresolved'
-        else:
-            state = 'RetroKit edition-name candidate'
-        languages = sorted(','.join(languages) for languages, _ in matches)
-        return state + ' · rights and retrieval unverified · ' + name[:100] + ' · ' + languages[0][:40]
-
-    def discover_manual(self, game, target, cycle, check):
-        catalog, source_stamp = cycle['catalog'], cycle['sourceStamp']
-        if self.entry('manual', game, target):
-            return 'existing supplemental file'
-        native, _ = self.native_state('manual', game, target, {}, catalog, check)
-        if native != 'missing':
+    def discover(self, kind, game, target, row, cycle, check):
+        catalog = cycle['catalog']
+        if row is not None:
+            return self.process(kind, game, target, row, catalog, check, cycle['sourceStamp'])
+        approval = cycle['approvals'].get(target)
+        native, _ = self.native_state(kind, game, target, approval or {}, catalog, check)
+        if native not in ('missing', 'Native inventory incomplete', 'Native inventory unavailable',
+                          'Native inventory unknown'):
             return native
-        edition, providers, retrokit, title = cycle['discovery'][target]
-        if retrokit:
-            self.report_source('manual', retrokit[0]['id'])
-        if retrokit and cycle['retrokit'] is None:
+        if self.entry(kind, game, target):
+            return 'existing supplemental file'
+        if cycle['invalidProviders']:
+            return 'Scraper provider settings unavailable'
+        if cycle['invalidApprovals'] and not cycle['providers']:
+            return 'Scraper approved index invalid'
+        detail = getattr(catalog, 'games', {}).get(game, {})
+        names = candidate_names(target, detail)
+        providers = [p for p in cycle['providers'] or ()
+                     if not p['systems'] or target[0] in p['systems']]
+        if kind == 'cheat':
+            return self.discover_cheat(game, target, approval, names, providers, native, cycle, check)
+        return self.discover_manual(game, target, names, detail.get('title'), providers, native, cycle, check)
+
+    def discover_cheat(self, game, target, row, names, providers, native, cycle, check):
+        providers = [p for p in providers if p['url'] == LIBRETRO_URL
+                     and p['adapter'] in ('cheat-reference', 'libretro-snapshot')]
+        if not providers:
+            return 'No supported enabled cheat source for this system'
+        self.report_source('cheat', providers[0]['id'])
+        members = cycle['members'].get((target[0], row['edition'] if row else Path(target[1]).stem), [])
+        if members:
+            cycle['readiness']['libretro'] = 'Reviewed member index loaded'
+            cycle['didSearch'] = True
+            selected, reason = select_libretro(row, members, providers)
+            if selected and native == 'missing':
+                return self.process('cheat', game, target, selected, cycle['catalog'], check, cycle['sourceStamp'])
+            edition = row['edition'] if row else Path(target[1]).stem
+            member = members[0]['member'] if len(members) == 1 else f'{len(members)} members'
+            return (reason or 'Libretro candidate · ' + native) + ' · ' + edition[:80] + ' · ' + member[:90]
+        if cycle['cheatCandidates'] is None:
+            check(True)
+            try:
+                cycle['cheatCandidates'] = cheat_candidates(self.root / 'cheat-candidates.json')
+            except (OSError, ValueError, TypeError):
+                cycle['cheatCandidates'] = {}
+            check(True)
+        index = cycle['cheatCandidates'].get(target[0])
+        if index is None:
+            if not cycle['cheatCandidates']:
+                cycle['readiness']['libretro'] = 'Candidate index missing or invalid'
+            return ('No supported Libretro catalog for this system' if cycle['cheatCandidates']
+                    else 'Libretro metadata unavailable')
+        cycle['readiness']['libretro'] = 'Pinned catalog validated'
+        cycle['didSearch'] = True
+        matches = matching_names(index, names)
+        stem = Path(target[1]).stem
+        if stem in matches:
+            return 'Libretro edition-name candidate · exact runtime and rights review required'
+        if matches:
+            return f'Libretro candidate · {len(matches)} title lead(s); exact runtime and rights review required'
+        return 'No exact Libretro catalog title match' if native == 'missing' else native
+
+    def retrokit_candidate(self, target, edition, names, providers, cycle, check):
+        if not providers:
+            return None
+        if cycle['retrokit'] is None:
             try:
                 cycle['retrokit'] = self.retrokit_sources(check)
             except (OSError, ValueError, TypeError, KeyError):
                 cycle['retrokit'] = {}
-        candidate = self.retrokit_candidate(target, edition, title, retrokit, cycle['retrokit'])
+        snapshot = cycle['retrokit'].get(RETROKIT_SYSTEMS[target[0]])
+        if snapshot is None:
+            if not cycle['retrokit']:
+                cycle['readiness']['retrokit'] = 'Pinned TSV missing or invalid'
+            return 'RetroKit metadata unavailable'
+        cycle['readiness']['retrokit'] = 'Pinned TSV validated'
+        cycle['didSearch'] = True
+        rows, index = snapshot
+        matches = {(name, languages, url) for name in matching_names(index, names)
+                   for languages, url in rows[name]
+                   if any(p['language'] == 'any' or (p['language'] or 'en') in languages for p in providers)}
+        if not matches:
+            return 'No exact RetroKit name and language match'
+        english = {match for match in matches if 'en' in match[1]}
+        if english and all(p['language'] in (None, 'en', 'any') for p in providers):
+            matches = english
+        # Regional/revision-normalized matches are useful leads. Prefer a
+        # literal edition when the provider catalog supplies one.
+        exact = {match for match in matches if match[0] == edition}
+        matches = exact or matches
+        name, languages, _ = min(matches)
+        state = ('RetroKit ambiguous candidates' if len(matches) > 1 else
+                 'RetroKit edition-name candidate' if name == edition else 'RetroKit title candidate')
+        return state + ' · rights and retrieval unverified · ' + name[:100] + ' · ' + ','.join(languages)[:40]
+
+    def discover_manual(self, game, target, names, title, providers, native, cycle, check):
+        catalog, source_stamp = cycle['catalog'], cycle['sourceStamp']
+        edition = manual_edition(target, title)
+        retrokit = [p for p in providers if target[0] in RETROKIT_SYSTEMS
+                    and p['adapter'] == 'retrokit-metadata' and p['url'] == RETROKIT_URL]
+        if retrokit:
+            self.report_source('manual', retrokit[0]['id'])
+        candidate = self.retrokit_candidate(target, edition, names, retrokit, cycle, check)
+        providers = [p for p in providers if p['adapter'] == 'archive-api'
+                     and p['url'] == 'https://archive.org/details/arcademanuals']
         if not providers:
-            return candidate or 'no supported manual source'
-        stamps = self.identity_stamps((target[1],))
-        saw_exact = False
+            if candidate and candidate.startswith('No exact') and native != 'missing':
+                return native
+            return candidate or 'No supported enabled manual source for this system'
+        query = tuple(dict.fromkeys(name for name in (edition, *names) if name and len(name) <= 200))
+        if not query:
+            return 'Scraper has no usable title or filename for metadata search'
+        stamps = (self.identity_stamps((target[1],))
+                  if edition and native == 'missing' and not cycle['invalidApprovals'] else None)
+        if cycle['archiveRetryAt'] > self.clock():
+            return (candidate if candidate and 'candidate' in candidate else
+                    'Provider Archive metadata temporarily deferred after connection failure')
+        saw_candidate = False
         search_limited = False
         for provider in providers:
             self.report_source('manual', provider['id'])
             interval = max(REQUEST_INTERVAL, 60 / (provider['rate_limit'] or 12))
             request = build_request(dict(provider, capability='manual', enabled=True,
-                                         access_status='api_metadata_only'), edition, target[0])
+                                         access_status='api_metadata_only'), query[0], target[0], aliases=query[1:])
             try:
                 search = parse_response(self.metadata(request, check, interval),
                                         provider_id=provider['id'], game_id=game)
+                cycle['readiness']['archive'] = 'Metadata connection verified'
+                cycle['didSearch'] = True
                 if search['start'] or search['total'] != len(search['candidates']) or search['total'] > MAX_RESULTS:
                     search_limited = True
                     continue
-                hits = [hit for hit in search['candidates'] if manual_title(hit['title'], edition)]
-                saw_exact |= bool(hits)
+                keys = {discovery_key(name) for name in names}
+                def related(hit):
+                    heading = hit['title'] or ''
+                    heading = re.sub(r'(?i)^(?:player )?(?:instruction )?manual\s*[-:]+\s*|'
+                                     r'(?i:\s+(?:-\s*)?(?:player |instruction )?manual$)', '', heading)
+                    return discovery_key(heading) in keys
+                saw_candidate |= any(related(hit) for hit in search['candidates'])
+                hits = [hit for hit in search['candidates']
+                        if stamps is not None and manual_title(hit['title'], edition)]
                 if len(hits) > 4:
                     return 'ambiguous Archive results'
-                items = []
+                items, fallback = [], []
                 for hit in hits:
                     identifier = hit['identifier']
                     metadata = decode_metadata(self.metadata('https://archive.org/metadata/' + identifier,
                                                              check, interval))
-                    item = licensed_manual(metadata, identifier, target[0], edition, provider['language'])
+                    language = provider['language'] or 'en'
+                    item = licensed_manual(metadata, identifier, target[0], edition,
+                                           'en' if language == 'any' else language)
                     if item and approved_url('manual', item['url']):
                         items.append(item)
+                    elif language == 'any':
+                        item = licensed_manual(metadata, identifier, target[0], edition, None)
+                        if item and approved_url('manual', item['url']):
+                            fallback.append(item)
+                items = items or fallback
             except ValueError as error:
+                cycle['readiness']['archive'] = 'Provider metadata invalid'
                 raise ProviderFailure('Provider metadata invalid', transient=True) from error
+            except ProviderFailure as error:
+                cycle['readiness']['archive'] = str(error)
+                if cycle['retries'] >= 3 or not error.transient:
+                    cycle['archiveRetryAt'] = self.clock() + max(60, error.delay)
+                    if candidate and 'candidate' in candidate:
+                        return candidate
+                raise
             if len(items) > 1:
                 return 'ambiguous licensed Archive manuals'
             if len(items) == 1:
@@ -1531,9 +1685,11 @@ class Scrapers:
                                     automatic_source=True, discovered_stamps=stamps)
         if search_limited:
             return 'Archive results exceeded review limit'
-        if saw_exact:
+        if saw_candidate:
             return 'Archive candidate · rights, identity or file unresolved'
-        return candidate or 'no exact Archive metadata match'
+        if candidate and not candidate.startswith('No exact'):
+            return candidate
+        return 'No exact Archive metadata match' if native == 'missing' else native
 
     def identity_hash(self, path, check):
         try:
@@ -1568,10 +1724,10 @@ class Scrapers:
                                      games={game: True}, targets={game: target})
         result = installed_document_inventory(projection, game, target,
                                               'nativeManual' if kind == 'manual' else 'nativeTips',
-                                              check, self.gamelist)
+                                              check, self.gamelists[kind])
         if result.state in ('unknown', 'incomplete'):
             return 'Native inventory ' + result.state, None
-        if result.state != 'missing' or kind == 'manual':
+        if result.state != 'missing' or kind == 'manual' or not row.get('nativeScopes'):
             return result.state, result.witness
         scope_stamps = {}
         try:
@@ -1600,11 +1756,11 @@ class Scrapers:
     def process(self, kind, game, target, row, catalog, check, source_stamp, *,
                 automatic_source=False, discovered_stamps=None):
         approval = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
-        if self.entry(kind, game, target, None if automatic_source else approval):
-            return 'existing supplemental file'
         native, witness = self.native_state(kind, game, target, row, catalog, check)
         if native != 'missing':
             return native
+        if self.entry(kind, game, target, None if automatic_source else approval):
+            return 'existing supplemental file'
         expected_digests = [(target[1], row.get('romSha256'))]
         if kind == 'cheat':
             expected_digests.extend(row['runtime']['files'].items())
@@ -1860,3 +2016,425 @@ def regular_directory(path):
         yield file_stamp(os.fstat(fd))
     finally:
         os.close(fd)
+
+
+GUIDE_CATALOG = 'https://query.wikidata.org/sparql'
+GUIDE_REPO = 'https://api.github.com/repos/icemantraveler/mkksg/contents/non_mk/streetfighter/sf2'
+GUIDE_REPO_FILE = 'non_mk/streetfighter/sf2/1991_sf2tww.htm'
+GUIDE_BATCH = 12
+GUIDE_RESULT_LIMIT = 96
+GUIDE_REFRESH = 30 * 86400
+GUIDE_RECHECK = 7 * 86400
+GUIDE_SOURCE = 'Wikidata P9075'
+GUIDE_DB_LIMIT = 2 * 1024 * 1024
+GUIDE_FREE_RESERVE = 12 * 1024 * 1024
+# With cache spill disabled, allow the database's full page set, eight
+# bytes per journal record and sector-aligned journal header/padding.
+GUIDE_JOURNAL_LIMIT = GUIDE_DB_LIMIT + 256 * 1024
+GUIDE_PLATFORMS = {
+    'nes': 'Q172742', 'gb': 'Q186437', 'dreamcast': 'Q184198', 'megadrive': 'Q10676',
+    'snes': 'Q183259', 'gba': 'Q188642', 'gbc': 'Q203992', 'n64': 'Q184839',
+    'psx': 'Q10677', 'mastersystem': 'Q209868', 'gamegear': 'Q751719', 'saturn': 'Q200912',
+}
+
+
+class GuideStorageDeferred(OSError):
+    pass
+
+
+class DenseGuideResults(ValueError):
+    pass
+
+
+def open_guide_metadata(url, *, query=None):
+    if (url, query is None) not in ((GUIDE_REPO, True), (GUIDE_CATALOG, False)):
+        raise ValueError('Unknown guide metadata endpoint')
+    headers = {'User-Agent': 'Arcade-Companion/1 (local guide catalog discovery)',
+               'Accept-Encoding': 'identity', 'Accept': 'application/json'}
+    data = None
+    if query is not None:
+        encoded = 'query=' + quote(query, safe='')
+        headers['Accept'] = 'application/sparql-results+json'
+        if len(encoded) <= 1800:
+            url += '?' + encoded
+        else:
+            data = encoded.encode('ascii')
+    return build_opener(ProxyHandler({}), NoGuideRedirect()).open(
+        Request(url, data=data, headers=headers), timeout=NETWORK_TIMEOUT)
+
+
+class NoGuideRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def guide_title(detail):
+    title = detail.get('title')
+    return title if field(title, 200) and title != 'Untitled' else ''
+
+
+def guide_binding(target, title):
+    # Version the matching policy so earlier private observations are rechecked.
+    return hashlib.sha256(json.dumps([2, target, title, GUIDE_PLATFORMS.get(target[0])]).encode()).digest()
+
+
+def guide_catalog_request(names):
+    values = ' '.join(json.dumps(name, ensure_ascii=False) + '@en' for name in sorted(names))
+    query = (
+        'SELECT DISTINCT ?name ?item ?guide ?platform WHERE { '
+        f'VALUES ?name {{ {values} }} '
+        '{ ?item rdfs:label ?name } UNION { ?item skos:altLabel ?name } '
+        '?item wdt:P9075 ?guide . OPTIONAL { ?item wdt:P400 ?platform } '
+        f'}} LIMIT {GUIDE_RESULT_LIMIT + 1}'
+    )
+    return query
+
+
+def guide_catalog_rows(body, names):
+    rows = json.loads(body)['results']['bindings']
+    if not isinstance(rows, list):
+        raise ValueError('Invalid guide metadata batch')
+    if len(rows) > GUIDE_RESULT_LIMIT:
+        raise DenseGuideResults('Incomplete guide metadata batch')
+    matches = defaultdict(dict)
+    for row in rows:
+        name = row['name']['value']
+        item = row['item']['value']
+        article = row['guide']['value']
+        platform = row.get('platform', {}).get('value', '')
+        entity = r'http://www\.wikidata\.org/entity/(Q[1-9][0-9]{0,15})'
+        if (name not in names or not re.fullmatch(entity, item)
+                or not isinstance(article, str)
+                or platform and not re.fullmatch(entity, platform)):
+            raise ValueError('Unexpected guide catalog binding')
+        url = 'https://strategywiki.org/wiki/' + quote(article.replace(' ', '_'), safe='') if len(article) <= 150 else ''
+        try:
+            guide_url('StrategyWiki', url, '')
+        except ValueError:
+            # The catalog may index routes outside the signed article policy.
+            matches[name].setdefault((item, ''), set()).add(platform)
+            continue
+        matches[name].setdefault((item, url), set()).add(platform)
+    return matches
+
+
+def guide_observation(platform, title, matches):
+    if not platform:
+        return 'unsupported platform', ''
+    if not title:
+        return 'no usable title', ''
+    if not matches:
+        return 'no catalog match', ''
+    entity = 'http://www.wikidata.org/entity/' + platform
+    same_platform = [(item, url) for (item, url), platforms in matches.items() if entity in platforms]
+    if not same_platform:
+        return 'no exact platform', ''
+    if len(same_platform) != 1 or any(not platforms - {''} for platforms in matches.values()):
+        return 'ambiguous', ''
+    item, url = same_platform[0]
+    if not url:
+        return 'unsupported route', ''
+    return 'catalog-linked', json.dumps([item.rsplit('/', 1)[-1], platform, url], separators=(',', ':'))
+
+
+class GuideDiscovery:
+    """Private, restartable metadata sweep using installed scraper admission."""
+
+    def __init__(self, worker, index):
+        self.worker = worker
+        self.index = index
+        self.catalog = None
+        self.targets = None
+        self.exhausted = False
+        self.pending = []
+        self.batch_size = GUIDE_BATCH
+        self.next_batch = 0
+        self.state = 'queued'
+        self.outcomes = {}
+        self.retry_at = None
+        self.repo_blocked = False
+        self.repo_key = 'https://icemantraveler.github.io/mkksg/' + GUIDE_REPO_FILE
+        self.path = worker.data / 'guide-discovery-v1.sqlite'
+        reviewed, _ = index.rows.get(('fbneo', 'sf2'), {}).get(self.repo_key, ('', {}))
+        self.repo_source = 'MKKomplete:' + str(reviewed)
+        self.repo_due = 0 if reviewed else float('inf')
+        try:
+            with closing(sqlite3.connect(self.path.absolute().as_uri() + '?mode=ro', uri=True,
+                                         timeout=0.2)) as db:
+                previous = db.execute(
+                    'SELECT state FROM checks WHERE source = ?', (self.repo_source,)).fetchone()
+            self.repo_blocked = previous is not None and previous[0] in ('broken', 'changed')
+        except sqlite3.Error:
+            pass
+
+    def links(self, target, detail):
+        links = [row for row in self.index.links(target, detail)
+                 if not (self.repo_blocked and unquote(row['url']) == self.repo_key)]
+        game = detail.get('id')
+        platform = GUIDE_PLATFORMS.get(target[0]) if target else None
+        if not game or not platform or not (title := guide_title(detail)):
+            return links
+        try:
+            with closing(sqlite3.connect(self.path.absolute().as_uri() + '?mode=ro', uri=True,
+                                         timeout=0.05)) as db:
+                result = db.execute("""SELECT provenance FROM discovery
+                    WHERE game=? AND binding=? AND due>? AND state='catalog-linked'""",
+                                    (game, guide_binding(target, title), int(self.worker.now()))).fetchone()
+            if result:
+                item, observed_platform, url = json.loads(result[0])
+                guide_url('StrategyWiki', url, target[0])
+                if (observed_platform == platform and re.fullmatch(r'Q[1-9][0-9]{0,15}', item)
+                        and urlsplit(url).path.count('/') == 2
+                        and unquote(url) not in native_guide_urls(detail)
+                        and all(unquote(row['url']) != unquote(url) for row in links)):
+                    links.append(dict(title='StrategyWiki guide', url=url, provider='StrategyWiki',
+                                      kind='gameplay', language='en', status='catalog-linked'))
+        except (sqlite3.Error, TypeError, ValueError, RecursionError):
+            pass
+        return links
+
+    def progress(self):
+        catalog = self.worker.view()[0]
+        outcomes = self.outcomes if catalog is self.catalog else {}
+        checked = sum(outcomes.values())
+        total = len(catalog.targets)
+        return dict(state=self.state, total=total, checked=checked, pending=total - checked,
+                    catalogLinked=outcomes.get('catalog-linked', 0), outcomes=outcomes,
+                    retryAt=self.retry_at)
+
+    def storage_budget(self):
+        # Before a write, reserve full budgets for both files. Already
+        # allocated bytes count against free space as an extra margin.
+        path = self.path
+        for file, limit in ((path, GUIDE_DB_LIMIT),
+                            (path.with_suffix('.sqlite-journal'), GUIDE_JOURNAL_LIMIT)):
+            if file.exists() and file.stat().st_size > limit:
+                raise GuideStorageDeferred('Guide database or journal exceeds overlay cap')
+        if any(path.with_suffix(suffix).exists() for suffix in ('.sqlite-wal', '.sqlite-shm')):
+            raise GuideStorageDeferred('Unexpected guide database sidecar')
+        space = os.statvfs(path.parent)
+        if space.f_bavail * space.f_frsize < GUIDE_FREE_RESERVE + GUIDE_DB_LIMIT + GUIDE_JOURNAL_LIMIT:
+            raise GuideStorageDeferred('Guide overlay free-space reserve')
+
+    @contextmanager
+    def database(self, check=None):
+        self.storage_budget()
+        # The installed helper limits access to the web UID. This worker alone
+        # writes the database. Request threads use short read-only connections.
+        with closing(sqlite3.connect(self.path, timeout=0.2)) as db:
+            if db.execute('PRAGMA journal_mode').fetchone()[0] != 'delete':
+                raise GuideStorageDeferred('Unexpected guide database journal mode')
+            db.execute('PRAGMA cache_spill = OFF')
+            pages = GUIDE_DB_LIMIT // db.execute('PRAGMA page_size').fetchone()[0]
+            if db.execute(f'PRAGMA max_page_count = {pages}').fetchone()[0] != pages:
+                raise GuideStorageDeferred('Guide database exceeds overlay cap')
+            db.execute('BEGIN')
+            db.execute("""CREATE TABLE IF NOT EXISTS discovery (
+                game TEXT PRIMARY KEY, binding TEXT NOT NULL, checked INTEGER NOT NULL,
+                due INTEGER NOT NULL, state TEXT NOT NULL, provenance TEXT NOT NULL
+            )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS checks (
+                source TEXT PRIMARY KEY, due INTEGER NOT NULL, baseline TEXT NOT NULL, state TEXT NOT NULL
+            )""")
+            if check is not None:
+                check(True)
+            db.commit()
+            yield db
+
+    def check(self, view, witness):
+        if self.worker.guard() != witness or self.worker.view() is not view:
+            raise Pause('guide discovery interrupted')
+
+    def fetch(self, url, check, *, query=None):
+        self.worker.request_slot(check, 10)
+        return b''.join(self.worker.network_chunks(
+            url, check, 512 * 1024, fetch=lambda destination: open_guide_metadata(destination, query=query)))
+
+    def revalidate_repo(self, db, check, now):
+        previous = db.execute(
+            'SELECT due, baseline, state FROM checks WHERE source = ?', (self.repo_source,)).fetchone()
+        due, baseline, state = previous or (0, '', '')
+        self.repo_blocked = state in ('broken', 'changed')
+        if due > now:
+            self.repo_due = due
+            return False
+        try:
+            rows = json.loads(self.fetch(GUIDE_REPO, check))
+            if not isinstance(rows, list) or len(rows) >= 1000:
+                raise ValueError('Incomplete guide repository listing')
+            files = [row for row in rows if row['path'] == GUIDE_REPO_FILE]
+            if not files:
+                state = 'broken'
+            else:
+                item, = files
+                sha = item['sha']
+                if item['type'] != 'file' or not re.fullmatch(r'[a-f0-9]{40}', sha):
+                    raise ValueError('Unexpected guide repository entry')
+                if not baseline and state in ('broken', 'changed'):
+                    state = 'changed'
+                else:
+                    baseline = baseline or sha
+                    state = 'present' if sha == baseline else 'changed'
+            delay = GUIDE_RECHECK
+        except (ProviderFailure, ValueError, TypeError, AttributeError, KeyError, RecursionError) as error:
+            delay = max(900, getattr(error, 'delay', 0))
+        check(True)
+        self.storage_budget()
+        db.execute('INSERT OR REPLACE INTO checks VALUES (?, ?, ?, ?)',
+                   (self.repo_source, now + delay, baseline, state))
+        check(True)
+        db.commit()
+        self.repo_due = now + delay
+        self.repo_blocked = state in ('broken', 'changed')
+        return True
+
+    def tick(self):
+        try:
+            self.sweep()
+        except Pause:
+            self.state = 'paused'
+            raise
+        except (GuideStorageDeferred, OSError, sqlite3.Error):
+            self.state = 'storage deferred'
+            self.retry_at = int(self.worker.now()) + 60
+            self.next_batch = self.worker.clock() + 60
+
+    def automatic(self):
+        try:
+            return self.worker.control('manual').get('automatic') is True
+        except (OSError, ValueError, AttributeError) as error:
+            raise Pause('guide source settings unavailable') from error
+
+    def sweep(self):
+        worker = self.worker
+        now = int(worker.now())
+        if not self.automatic():
+            self.state = 'automatic off'
+            self.retry_at = None
+            return
+        if self.state == 'automatic off':
+            self.next_batch = 0
+        if not worker.data.is_dir():
+            self.state = 'storage deferred'
+            self.retry_at = None
+            return
+        if worker.clock() < self.next_batch:
+            return
+        witness = worker.guard()
+        view = worker.view()
+        catalog = view[0]
+
+        last = worker.clock()
+
+        def check(force=False):
+            nonlocal last
+            if worker.stop.is_set() or worker.view() is not view:
+                raise Pause('guide discovery interrupted')
+            if force or worker.clock() - last >= 0.20:
+                self.check(view, witness)
+                if not self.automatic():
+                    raise Pause('guide discovery disabled')
+                last = worker.clock()
+
+        self.next_batch = worker.clock() + 2
+        with self.database(check) as db:
+            self.state = 'scanning'
+            self.retry_at = None
+            if catalog is not self.catalog:
+                self.targets = None
+                self.exhausted = False
+                self.pending = []
+                self.batch_size = GUIDE_BATCH
+                obsolete = [(game,) for game, binding in db.execute('SELECT game, binding FROM discovery')
+                            if game not in catalog.targets or binding != guide_binding(
+                                catalog.targets[game], guide_title(catalog.games[game]))]
+                check(True)
+                db.executemany('DELETE FROM discovery WHERE game = ?', obsolete)
+                check(True)
+                db.commit()
+                self.refresh_outcomes(db)
+                self.catalog = catalog
+            if now >= self.repo_due and self.revalidate_repo(db, check, now):
+                return
+            retry = db.execute('SELECT due FROM checks WHERE source = ?', (GUIDE_SOURCE,)).fetchone()
+            if retry and retry[0] > now:
+                self.defer_provider(retry[0], now)
+                return
+            if not self.pending:
+                self.pending = self.next_games(db, catalog, now)
+            batch = self.pending[:self.batch_size]
+            if not batch:
+                self.complete_if_exhausted()
+                return
+            names = {title for _, _, platform, title in batch if platform and title}
+            dense = False
+            try:
+                matches = (guide_catalog_rows(
+                    self.fetch(GUIDE_CATALOG, check, query=guide_catalog_request(names)), names)
+                    if names else {})
+            except DenseGuideResults:
+                if len(names) > 1:
+                    self.batch_size = len(batch) // 2
+                    return
+                # An incomplete single-title response supplies no link.
+                matches, dense = {}, True
+            except (ProviderFailure, ValueError, TypeError, AttributeError, KeyError, RecursionError) as error:
+                # Preserve the most recent completed observation during outages.
+                check(True)
+                self.storage_budget()
+                retry_at = now + max(120, getattr(error, 'delay', 0))
+                db.execute('INSERT OR REPLACE INTO checks VALUES (?, ?, ?, ?)',
+                           (GUIDE_SOURCE, retry_at, '', 'deferred'))
+                check(True)
+                db.commit()
+                self.defer_provider(retry_at, now)
+                return
+            check(True)
+            self.storage_budget()
+            for game, binding, platform, title in batch:
+                state, provenance = guide_observation(platform, title, matches.get(title, {}))
+                delay = GUIDE_REFRESH
+                if dense and platform and title:
+                    state, delay = 'catalog results truncated', 86400
+                db.execute('INSERT OR REPLACE INTO discovery VALUES (?, ?, ?, ?, ?, ?)',
+                           (game, binding, now, now + delay, state, provenance))
+            db.execute('DELETE FROM checks WHERE source = ?', (GUIDE_SOURCE,))
+            check(True)
+            db.commit()
+            del self.pending[:len(batch)]
+            if not self.pending:
+                self.batch_size = GUIDE_BATCH
+                self.complete_if_exhausted()
+            self.refresh_outcomes(db)
+
+    def complete_if_exhausted(self):
+        if self.exhausted:
+            self.state = 'complete'
+            self.next_batch = self.worker.clock() + 300
+
+    def refresh_outcomes(self, db):
+        self.outcomes = dict(db.execute('SELECT state, count(*) FROM discovery GROUP BY state'))
+
+    def defer_provider(self, retry_at, now):
+        self.state = 'provider deferred'
+        self.retry_at = retry_at
+        self.next_batch = self.worker.clock() + min(30, retry_at - now)
+
+    def next_games(self, db, catalog, now):
+        if self.targets is None:
+            self.targets = iter(catalog.targets.items())
+            self.exhausted = False
+        batch = []
+        for _ in range(GUIDE_BATCH):
+            entry = next(self.targets, None)
+            if entry is None:
+                self.targets = None
+                self.exhausted = True
+                break
+            game, target = entry
+            title = guide_title(catalog.games[game])
+            binding = guide_binding(target, title)
+            cached = db.execute('SELECT binding, due FROM discovery WHERE game = ?', (game,)).fetchone()
+            if not cached or cached[0] != binding or cached[1] <= now:
+                batch.append((game, binding, GUIDE_PLATFORMS.get(target[0]), title))
+        return batch

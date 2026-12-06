@@ -32,6 +32,7 @@ from manuals import BUDGET, ManualStore
 from native_documents import MIN_FREE_PERCENT, NativeDocuments, enforce_budget, has_headroom, read_approvals
 from native_inventory import Inventory
 from provider_admin import ProviderAdmin
+from provider_replay import GUIDE_SEED, GuideIndex
 from persistent_state import add_arguments, private_state_dir, selected_state, local_key as state_key
 from shared_media import DOCUMENTS, SharedMedia, open_media, shared_route
 from supplemental_maintenance import (InstalledDiscovery, InstalledDocumentMaintenance,
@@ -398,11 +399,14 @@ class Handler(BaseHTTPRequestHandler):
                 view['armed'] = self.server.application_update_client.status()
             return self.respond(200, view)
         if path == '/api/status':
+            scrapers = getattr(self.server, 'scrapers', None)
+            guides = getattr(scrapers, 'guides', None)
+            progress = {'guideDiscovery': guides.progress()} if guides is not None else {}
             if targets := self.native_launch_targets():
-                return self.respond(200, {'state': 'native-ready', 'ids': sorted(targets)})
+                return self.respond(200, {'state': 'native-ready', 'ids': sorted(targets), **progress})
             if pilot := getattr(self.server, 'launch_pilot', None):
-                return self.respond(200, {'state': 'pilot-ready', 'ids': sorted(pilot.targets)})
-            return self.respond(200, {'state': self.server.launcher.state()})
+                return self.respond(200, {'state': 'pilot-ready', 'ids': sorted(pilot.targets), **progress})
+            return self.respond(200, {'state': self.server.launcher.state(), **progress})
         if path == '/api/games':
             try:
                 filters = dict(parse_qsl(url.query, max_num_fields=16))
@@ -436,6 +440,9 @@ class Handler(BaseHTTPRequestHandler):
             elif scrapers and not detail.get('nativeTips'):
                 if result := scrapers.entry('cheat', game_id, catalog.targets.get(game_id)):
                     detail['cheats'] = {**result[2], 'url': '/cheat/' + game_id}
+            if (index := getattr(self.server, 'guide_index', None)) and (
+                    links := index.links(catalog.targets.get(game_id), detail)):
+                detail['guideLinks'] = links
             return self.respond(200, detail)
         if documents:
             match = re.fullmatch('/shared/(' + ID + ')/(nativeManual|nativeTips)', path)
@@ -579,7 +586,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     def __init__(self, port, catalog, launcher, token='', manuals=None, shared=None, documents=None,
-                 admin=None, cheats=None, *, lan=None, launch_pilot=None, document_activity=None):
+                 admin=None, cheats=None, *, lan=None, launch_pilot=None, document_activity=None, guide_index=None):
         self.lan_read_only = lan is not None
         if self.lan_read_only and (admin is not None or launcher.adapter is not None or token):
             raise ValueError('LAN library cannot run admin or launch')
@@ -590,6 +597,7 @@ class Server(ThreadingHTTPServer):
         super().__init__((address, port), Handler)
         self.authority = address if self.lan_read_only and self.server_port == 80 else f'{address}:{self.server_port}'
         self.native_view = (catalog, shared, documents)
+        self.guide_index = guide_index
         self.document_maintenance = None
         if document_activity is not None:
             collect, contended = document_activity
@@ -658,6 +666,8 @@ def main(*, launch_pilot_factory=None, document_activity=None,
     parser = argparse.ArgumentParser()
     parser.add_argument('--local-provider-admin', action='store_true')
     parser.add_argument('--allow-weak-admin-password', action='store_true')
+    parser.add_argument('--guide-index', nargs=2, metavar=('JSON', 'SHA256'),
+                        help='Optional pinned, locally reviewed guide links')
     parser.add_argument('--cheat-fixture', nargs=2, metavar=('JSON', 'SHA256'))
     parser.add_argument('--cheat-snapshots', nargs=2, metavar=('JSON', 'SHA256'))
     parser.add_argument('--archive-review', nargs=4, metavar=('GAME_ID', 'PROVIDER_ID', 'JSON', 'SHA256'))
@@ -894,9 +904,17 @@ def run(args, parser, state, admin_hash, *, launch_pilot_factory=None, document_
             raise ValueError('Launch pilot requires an unprivileged LAN process')
         launch_options['launch_pilot'] = launch_pilot_factory(catalog.targets)
     installed_scrapers = args.installed_cache_only and args.lan_address and document_activity is None
+    guide_index = GuideIndex(GUIDE_SEED) if installed_scrapers else None
+    if args.guide_index:
+        guide_index = None
+        path, pin = args.guide_index
+        try:
+            guide_index = GuideIndex.load(Path(path), pin)
+        except (OSError, ValueError):
+            print('Guide index unavailable. Check local file, review schema and SHA-256.', file=sys.stderr)
     with scraper_storage(state, enabled=installed_scrapers) as storage, Server(
             args.port, catalog, launcher, token, store, shared, documents,
-            admin=admin, cheats=cheats, lan=args.lan_address,
+            admin=admin, cheats=cheats, lan=args.lan_address, guide_index=guide_index,
             document_activity=document_activity if args.installed_cache_only else None,
             **launch_options) as server:
         if args.native_refresh:
@@ -917,8 +935,10 @@ def run(args, parser, state, admin_hash, *, launch_pilot_factory=None, document_
         if storage is not None and os.geteuid() != 0:
             discovery = Scrapers(Path('/overlay/arcade-scrapers'), lambda: server.native_view,
                                  key, lambda: scraper_activity(server.authority), use_registry=True,
-                                 storage=storage)
+                                 storage=storage, guide_index=guide_index if not args.guide_index else None)
             server.scrapers = discovery
+            if discovery.guides is not None:
+                server.guide_index = discovery.guides
         elif document_settings.enabled and getattr(server, 'document_maintenance', None) is not None:
             discovery = InstalledDiscovery(server.document_maintenance, queue, lambda: server.native_view,
                                            document_settings, fetch=document_fetch)

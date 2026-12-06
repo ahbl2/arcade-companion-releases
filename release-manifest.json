@@ -26,8 +26,8 @@
       "size": 2239
     },
     "deployment/runtime-resources-v1.json": {
-      "sha256": "533b479ac4f8cb105c33364fbd7e1e211ddb0947ee25bce85e3f205129c7c25f",
-      "size": 34674
+      "sha256": "55966a8ad28ad3703da269a5ff4a254d6440c959444271782c9ac6429be9bbec",
+      "size": 34720
     },
     "docs/MIGRATION_BASELINE.md": {
       "sha256": "1c15817e14f817753be3f3d54774fee63886050f3c684228f345ea48d1488f65",
@@ -122,8 +122,8 @@
       "size": 3386
     },
     "lcd/runtime_health.py": {
-      "sha256": "2b1eabfc6be453620e8d4a82b3d565c0f1c6ddb5ecdaa5d5068052e3658634ad",
-      "size": 3656
+      "sha256": "fd8353305625c998b524505b309d60a6f4f286f07e5b05a158ca1d534479c786",
+      "size": 4167
     },
     "lcd/runtime_mapping.py": {
       "sha256": "fcb4a137fe17b777fe1d898e4e5c6d3cb68c0729c55a2515ab047da66bf76d26",
@@ -170,12 +170,12 @@
       "size": 4165
     },
     "web/app.py": {
-      "sha256": "a10c35d6c85c739bcf162fb67c9bc781c6052ad10dd1516037c1170a0f7aec21",
-      "size": 51984
+      "sha256": "673856e6a1e286812449902d32c2bc1b4e5192dd9d3c8b7b6500c73c29f4a16a",
+      "size": 53255
     },
     "web/archive_discovery.py": {
-      "sha256": "29307714eee01c740935e85bbed5124f499c704858f9292b40779e482c3b987e",
-      "size": 6260
+      "sha256": "e7c6146449008b2eda54e9f0995aec7f5e50dd1934f440972439944c528617af",
+      "size": 6529
     },
     "web/archive_provider.py": {
       "sha256": "a6dca7950369238d058039acc9e25c9aea635387d1fbd7ce886c9dbf6b2e662f",
@@ -278,8 +278,8 @@
       "size": 6960
     },
     "web/provider_replay.py": {
-      "sha256": "c00ab129541406c27bd58bb0b3e26a51f0ac54e8310644fbf2093c96fefa7bb7",
-      "size": 3179
+      "sha256": "47fe7a5fd3c7353574bf9018766377db55b57d78534bdf78e4c82e2970a0f580",
+      "size": 14185
     },
     "web/shared_identity.py": {
       "sha256": "6a969635e0aa0f0477273a63012489d82a987fe0e525f0dcff0849e38db3f15c",
@@ -294,24 +294,24 @@
       "size": 3720
     },
     "web/static/admin.js": {
-      "sha256": "ff5c422e0951b336b8e6bd54a0d77a4d26e14bfd6da3a181e31c122aad11eb03",
-      "size": 13831
+      "sha256": "b6bb295d2698ffad65d41124b088589ea7f99fe8b7541d42ba491c9725215e87",
+      "size": 13839
     },
     "web/static/app.js": {
-      "sha256": "0fb6c73820a8c015792a9ad39674a6d3a11c08eba8094b97f23ad95044ee763a",
-      "size": 52085
+      "sha256": "396b1e3f0d59504048db9d892633886dc7556d85c11b9c2ef907f12662482b87",
+      "size": 65224
     },
     "web/static/index.html": {
       "sha256": "3ef0b1ce9cdad261dcd5223a31a8d3f0b2a12bab18aac3cf098f0c58243c2c6b",
       "size": 1531
     },
     "web/static/style.css": {
-      "sha256": "a0437f0e1c228f8015fa125c1503d9444b779d3850b113c016e2ad07894a8040",
-      "size": 22088
+      "sha256": "650f52b6e7aa422ba1cd3f1eb07e13148ea14a01054f5bef036827c5f97ca207",
+      "size": 30056
     },
     "web/supplemental_maintenance.py": {
-      "sha256": "30eef342ec4bf93e8c02f0df6dc71717cf4b67af67106580f6ef34ec4645696f",
-      "size": 88683
+      "sha256": "d29959442e44e71d7fd209df503345a5816011d3eebc04e3e26b348cfd18d136",
+      "size": 116908
     }
   },
   "license_notices": [
@@ -324,6 +324,6 @@
   "project_license_assertion": null,
   "schema": "arcade-unified-source-bundle-v1",
   "service_paths_configured": false,
-  "source_revision": "76689aa672caedc6bbdea66ef2a1cd02b2c5a74d",
+  "source_revision": "bba1e814c35c3f5117ace3fd1e902a7ef3cd9f0b",
   "working_tree_state": "clean"
 }
