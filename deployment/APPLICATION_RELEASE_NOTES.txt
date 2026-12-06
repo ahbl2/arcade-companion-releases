@@ -1,5 +1,5 @@
-RC5 improves the manual and cheat scraper dashboard with automatic progress refresh, current game and source, outcome counts, downloaded bytes and recent results. Source-eligible counts are separate from the library total.
+RC6 puts progress, source controls and recent activity into three tabs on both scraper pages. Overview shows the share of eligible games checked, six outcomes and readable transfer sizes. Manual and cheat controls stay independent.
 
-Scrapers recognize verified video screensaver, sleep and resume activity and pause during gameplay, launches or uncertain activity. Existing native content takes priority. Automatic preferences remain independent and saved.
+Provider timeouts, DNS, TLS, HTTP and rate limits now show distinct status. Temporary failures wait and retry without counting as checked. Slower requests still pause work on gameplay. Archive discovery looks for more literal edition formats and verifies large ROMs only when a licensed PDF has been selected. Native content still takes priority.
 
-A separately maintained provider helper upgrade is required on installations using the RC3 provider policy to enable Libretro metadata discovery or RetroKit. The application update alone does not replace that helper. Libretro still requires reviewed exact-runtime source data; RetroKit remains candidate-only. Actual cabinet acquisition acceptance is pending.
+The separate verified provider kit remains required for older installations to use Libretro or RetroKit metadata. Libretro also requires a reviewed exact-runtime index and item rights. RetroKit remains a metadata candidate.

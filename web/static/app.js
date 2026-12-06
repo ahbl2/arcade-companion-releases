@@ -1043,6 +1043,58 @@ function navigate(destination, focus = true, scroll = 0) {
   if (!reuseDetailTab(undefined, focus)) render(focus, scroll);
 }
 
+function setupScraperTabs(panel) {
+  const nav = document.querySelector('.scraper-tabs');
+  const tabs = Array.from(nav.querySelectorAll('a'));
+  const sections = Array.from(panel.querySelectorAll('[data-scraper-tabpanel]'));
+  nav.setAttribute('role', 'tablist');
+  for (const [index, tab] of tabs.entries()) {
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-controls', sections[index].id);
+    sections[index].setAttribute('role', 'tabpanel');
+    sections[index].setAttribute('aria-labelledby', tab.id);
+    sections[index].tabIndex = 0;
+  }
+  function select(index) {
+    for (const [position, tab] of tabs.entries()) {
+      const active = position === index;
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      sections[position].hidden = !active;
+    }
+  }
+  function activate(index) {
+    history.replaceState(history.state, '', tabs[index].hash);
+    select(index);
+  }
+  function fromLocation() {
+    select(Math.max(0, tabs.findIndex(tab => tab.hash === location.hash)));
+  }
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('click', event => {
+      event.preventDefault();
+      activate(index);
+    });
+    tab.addEventListener('keydown', event => {
+      const next = {
+        ArrowLeft: (index + tabs.length - 1) % tabs.length,
+        ArrowRight: (index + 1) % tabs.length,
+        Home: 0,
+        End: tabs.length - 1,
+      }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      activate(next);
+      tabs[next].focus();
+    });
+  });
+  panel.addEventListener('submit', event => {
+    if (event.target.closest('#sources')) event.target.action += '#sources';
+  });
+  window.addEventListener('hashchange', fromLocation);
+  fromLocation();
+}
+
 function watchScraperProgress(panel) {
   const status = document.querySelector('[data-scraper-refresh]');
   let timer;
@@ -1065,7 +1117,11 @@ function watchScraperProgress(panel) {
       const markup = new DOMParser().parseFromString(await response.text(), 'text/html');
       const report = markup.querySelector('[data-progress-report]');
       if (!report) throw new Error('progress unavailable');
-      if (panel.firstElementChild?.outerHTML !== report.outerHTML) panel.replaceChildren(report);
+      for (const section of panel.querySelectorAll('[data-progress-part]')) {
+        const next = report.querySelector(`[data-progress-part="${section.dataset.progressPart}"]`);
+        if (!next) throw new Error('progress unavailable');
+        if (section.innerHTML !== next.innerHTML) section.replaceChildren(...next.childNodes);
+      }
       delay = 6000;
       status.textContent = '';
     } catch {
@@ -1089,6 +1145,7 @@ function watchScraperProgress(panel) {
 function startPage() {
   const panel = document.querySelector('[data-scraper-progress]');
   if (panel) {
+    setupScraperTabs(panel);
     watchScraperProgress(panel);
     return;
   }

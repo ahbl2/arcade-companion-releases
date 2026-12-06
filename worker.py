@@ -1142,8 +1142,8 @@ def settings_message(message):
     return f'<p class="settings-message" role="status">{html.escape(message)}</p>' if message else ''
 
 
-def settings_facts(items):
-    return '<dl class="settings-facts">' + ''.join(
+def settings_facts(items, *, extra_class=""):
+    return f'<dl class="settings-facts{extra_class}">' + ''.join(
         f'<div><dt>{label}</dt><dd>{html.escape(value)}</dd></div>' for label, value in items
     ) + '</dl>'
 
@@ -1273,7 +1273,7 @@ def movable_sources(rows):
     return [row['id'] for row in rows if row['id'] != 'screenscraper']
 
 
-def scraper_progress_html(scraper):
+def scraper_progress_parts(scraper):
     report = scraper.get('report', {})
     def count(value):
         return value if type(value) is int and 0 <= value <= 2**53 - 1 else None
@@ -1297,34 +1297,57 @@ def scraper_progress_html(scraper):
                 if total is not None and checked is not None and checked <= total else '')
              + '></progress>')
     automatic = scraper.get('automatic')
-    facts = [
+    percentage = (f'{checked / total:.1%}' if checked is not None and total and checked <= total
+                  else '0%' if checked == total == 0 else '—')
+    size = count(report.get('downloadedBytes'))
+    bytes_label = shown(size)
+    if size is not None:
+        for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'):
+            if size < 1024 or unit == 'PiB':
+                bytes_label = f'{size:,} B' if unit == 'B' else f'{size:,.1f} {unit}'
+                break
+            size /= 1024
+    summary = settings_facts([
+        ('Games checked', shown(checked)), ('Source eligible', shown(total)),
+        ('Library games', shown(count(report.get('library')))),
+    ], extra_class=' scraper-counts')
+    details = settings_facts([
         ('Automatic', 'On' if automatic is True else 'Off' if automatic is False else '—'),
         ('Status', label(report.get('state', 'Waiting for web worker'))),
-        ('Cabinet activity at last check', label(report.get('activity'))),
-        ('Library games', shown(count(report.get('library')))),
-        ('Source eligible', shown(total)),
-        ('Games checked', shown(checked)),
+        ('Cabinet activity', label(report.get('activity'))),
         ('Current game', label(report.get('current'), 120)),
         ('Current source', label(report.get('source'), 64)),
-        ('Verified download bytes this pass', shown(count(report.get('downloadedBytes')))),
-        ('Last successful download', stamp(report.get('lastSuccess'))),
+        ('Downloaded this pass', bytes_label),
+        ('Last download', stamp(report.get('lastSuccess'))),
         ('Source index', label(report.get('index'))),
-    ]
+    ])
     outcomes = report.get('outcomes')
-    if isinstance(outcomes, dict) and 'downloadedBytes' in report:
-        facts.extend((item.capitalize(), shown(count(outcomes.get(item, 0))))
-                     for item in ('downloaded', 'native present', 'already acquired', 'no match', 'error', 'blocked'))
+    tiles = ''
+    for item in ('downloaded', 'native present', 'already acquired', 'no match', 'error', 'blocked'):
+        value = count(outcomes.get(item, 0)) if isinstance(outcomes, dict) else None
+        tiles += f'<div><dt>{item.capitalize()}</dt><dd>{shown(value)}</dd></div>'
     history = report.get('history')
     events = []
     if isinstance(history, list):
         for event in reversed(history[-8:]):
             if isinstance(event, dict):
-                events.append('<li>' + html.escape(' · '.join((
+                when, game, source, state = map(html.escape, (
                     stamp(event.get('time')), label(event.get('game'), 120),
-                    label(event.get('source'), 64), label(event.get('state'))))) + '</li>')
-    return ('<div data-progress-report>' + meter + settings_facts(facts)
-            + ('<h3>Recent outcomes</h3><ul>' + ''.join(events) + '</ul>' if events else '')
-            + '</div>')
+                    label(event.get('source'), 64), label(event.get('state'))))
+                events.append(f'<li><strong>{game}</strong><span>{state}</span>'
+                              f'<small>{when} · {source}</small></li>')
+    activity = ('<h2>Recent activity</h2><p>Last 8 events at most, newest first.</p>'
+                + ('<ul class="scraper-events">' + ''.join(events) + '</ul>'
+                   if events else '<p>No recent activity.</p>'))
+    overview = (f'<p class="scraper-percent"><strong>{percentage}</strong> checked</p>{meter}{summary}'
+                f'<dl class="scraper-tiles">{tiles}</dl>{details}')
+    return {'overview': overview, 'activity': activity}
+
+
+def scraper_progress_html(scraper):
+    return '<div data-progress-report>' + ''.join(
+        f'<div data-progress-part="{part}">{markup}</div>'
+        for part, markup in scraper_progress_parts(scraper).items()) + '</div>'
 
 
 def provider_page(capability, view):
@@ -1384,18 +1407,17 @@ def provider_page(capability, view):
             + form('scraper-auto-off' if automatic else 'scraper-auto-on', '',
                    label='Turn automatic off' if automatic else 'Turn automatic on')
             + '</div>')
+    progress = scraper_progress_parts(scraper)
     scraper_panel = (
-        f'<section class="settings-panel"><h2>{label} scraper</h2>'
-        + f'<div data-scraper-progress="{path}/progress">'
-        + scraper_progress_html(scraper) + '</div>'
-        + '<p data-scraper-refresh role="status"></p>'
-        + scraper_actions
-        + ('<p><a href="https://archive.org/details/retrokit-manuals">RetroKit manual catalog</a>'
-           ' reports candidates from a pinned source index. Enable Internet Archive '
-           'below to look for eligible direct PDFs.</p>' if capability == 'manual' else
-           '<p>Libretro discovery uses a prepared source index. Downloads require an exact runtime '
-           'match, item rights and a fresh native inventory gap.</p>')
-        + '</section>')
+        '<section id="overview" class="settings-panel" data-scraper-tabpanel>'
+        + scraper_actions + '<div data-progress-part="overview">'
+        + progress['overview'] + '</div></section>')
+    source_note = (
+        '<p><a href="https://archive.org/details/retrokit-manuals">RetroKit manual catalog</a>'
+        ' reports candidates from a pinned source index. Internet Archive searches for eligible direct PDFs.</p>'
+        if capability == 'manual' else
+        '<p>Libretro uses a prepared index. Retrieval requires an exact runtime match, item rights '
+        'and a fresh native inventory gap.</p>')
     cards = []
     for row in rows:
         provider_id, config = row['id'], row['config']
@@ -1440,18 +1462,11 @@ def provider_page(capability, view):
                        'value="yes" required>Confirm removal</label>', provider_id, 'Remove source')
                 + '</details></details>')
         cards.append(
-            '<div class="source-record" role="rowgroup"><div class="source-row" role="row">'
-            f'<div role="cell" class="source-name"><strong>{name}</strong><small>{escape(config["url"])}</small></div>'
-            f'<div role="cell"><span class="source-mobile-label">Priority </span>{config["priority"]}</div>'
-            f'<div role="cell">{status}</div><div role="cell">{escape(review)}</div>'
-            f'<div role="cell" class="source-actions">{controls}</div></div>'
-            + (f'<div role="row"><div role="cell" aria-colspan="5">{editor}</div></div>' if editor else '')
-            + '</div>')
-    table = ('<div class="source-table" role="table" aria-label="Configured sources"><div class="source-row source-head" role="row">'
-             + ''.join(f'<div role="columnheader">{label}</div>'
-                       for label in ('Source', 'Priority', 'Status', 'Access review', 'Order'))
-             + '</div>' + ''.join(cards) + '</div>') if cards else (
-                 '<p class="settings-panel">No sources configured.</p>' if nonces else '')
+            '<details class="settings-panel source-record">'
+            f'<summary><span>{name}</span><small>{status} · {config["priority"]}</small></summary>'
+            f'<p class="source-url">{escape(config["url"])}</p><p>{escape(review)}</p>'
+            f'<div class="source-actions">{controls}</div>{editor}</details>')
+    table = ''.join(cards) if cards else '<p>No sources configured.</p>' if nonces else ''
     add = ''
     if nonces:
         defaults = {'adapter': 'catalog-index' if capability == 'manual' else 'cheat-reference', 'priority': 100}
@@ -1466,15 +1481,21 @@ def provider_page(capability, view):
                            access_evidence='docs/RETROKIT_MANUAL_PROVIDER_REVIEW.md')
             add += '<div class="settings-panel">' + form(
                 'add', changes_input(changes), label='Add RetroKit candidate source') + '</div>'
+    tabs = ''.join(f'<a id="tab-{tab}" href="#{tab}">{tab.title()}</a>'
+                   for tab in ('overview', 'sources', 'activity'))
     return settings_page(path, (
-        '<p class="settings-intro">Recalbox sources take priority. Supplemental content requires '
-        'a verified gap in the native inventory and an approved source.</p>'
-        + settings_message(view.get('message', ''))
+        settings_message(view.get('message', ''))
         + (settings_message('The pinned provider helper needs a compatible policy for '
                             + ('Libretro metadata.' if capability == 'cheat' else 'RetroKit metadata.'))
            if view.get('legacyPolicy') else '')
-        + scraper_panel + table + add
-        + f'<a class="secondary" href="{path}">Refresh sources</a>'), view)
+        + f'<nav class="scraper-tabs" aria-label="{label} scraper sections">{tabs}</nav>'
+        + f'<div class="scraper-dashboard" data-scraper-progress="{path}/progress">'
+        + scraper_panel
+        + '<section id="sources" class="scraper-sources" data-scraper-tabpanel>'
+        + '<p>Recalbox sources take priority.</p>' + source_note + table + add + '</section>'
+        + '<section id="activity" class="settings-panel" data-scraper-tabpanel>'
+        + '<div data-progress-part="activity">' + progress['activity'] + '</div></section>'
+        + '<p data-scraper-refresh role="status"></p></div>'), view)
 
 
 def provider_form(capability, form):

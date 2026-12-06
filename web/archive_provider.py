@@ -132,7 +132,8 @@ def replay(path, pin, provider, game_id, fingerprint, system):
 
 # Identity is literal. The native filename supplies the region/revision, while the
 # item title and system subject must identify the same edition independently.
-EDITION = re.compile(r"(.+) \((USA|Europe|Japan|World|Australia|Korea|Brazil|Canada|France|Germany|Spain|Italy|UK)\)(?: \(Rev [0-9A-Z]+\))?")
+REGION = r'(?:USA|Europe|Japan|World|Australia|Korea|Brazil|Canada|France|Germany|Spain|Italy|UK)'
+EDITION = re.compile(rf'(.+) \({REGION}(?:, {REGION}){{0,3}}\)(?: \(Rev [0-9A-Z]+\))?')
 MANUAL_POLICY = 'archive-open-manual-v1'
 OPEN_LICENSE = re.compile(
     r'https?://creativecommons\.org/(?:publicdomain/(?:zero|mark)/1\.0|licenses/by(?:-sa)?/[234]\.0)/?'
@@ -143,6 +144,9 @@ SYSTEM_SUBJECTS = {
     'n64': 'Nintendo 64', 'megadrive': 'Sega Mega Drive', 'mastersystem': 'Sega Master System',
     'gamegear': 'Sega Game Gear', 'psx': 'PlayStation', 'psp': 'PlayStation Portable',
     'saturn': 'Sega Saturn', 'dreamcast': 'Sega Dreamcast', 'pcengine': 'PC Engine',
+    'nds': 'Nintendo DS', 'segacd': 'Sega CD', 'atari2600': 'Atari 2600',
+    'atari5200': 'Atari 5200', 'atari7800': 'Atari 7800', 'atarilynx': 'Atari Lynx',
+    'atarijaguar': 'Atari Jaguar',
 }
 
 
@@ -151,6 +155,10 @@ def manual_edition(target, title):
     match = EDITION.fullmatch(edition)
     if target[0] in SYSTEM_SUBJECTS and match and title in (match[1], edition):
         return edition
+
+
+def manual_title(title, edition):
+    return title in (edition + ' Manual', edition + ' - Manual', 'Manual - ' + edition)
 
 
 def licensed_manual(record, identifier, system, edition, language):
@@ -168,7 +176,7 @@ def licensed_manual(record, identifier, system, edition, language):
             or not isinstance(license_url, str) or not OPEN_LICENSE.fullmatch(license_url)
             or not isinstance(subjects, list) or not all(isinstance(value, str) for value in subjects)
             or SYSTEM_SUBJECTS[system].casefold() not in {value.casefold() for value in subjects}
-            or metadata.get('title') not in (edition + ' Manual', edition + ' - Manual')
+            or not manual_title(metadata.get('title'), edition)
             or row.get('licenseurl', license_url) != license_url
             or metadata.get('rights') or row.get('rights')
             or not field(metadata.get('creator'), 180)):

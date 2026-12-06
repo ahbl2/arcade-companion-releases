@@ -1,14 +1,18 @@
 """Single-flight scheduling for supplemental manuals and cheat guidance."""
 import fcntl
 import hashlib
+from http.client import HTTPException
+from email.utils import parsedate_to_datetime
 import json
 import os
 from pathlib import Path
+from queue import Empty, Full, Queue
 import re
 import select
 import shutil
 import socket
 import sqlite3
+import ssl
 import stat
 import time
 from collections import defaultdict
@@ -17,12 +21,12 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from threading import Event, Lock, Thread
 from types import SimpleNamespace
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from archive_discovery import MAX_RESULTS, build_request, decode_metadata, parse_response
-from archive_provider import MANUAL_POLICY, licensed_manual, manual_edition
+from archive_provider import MANUAL_POLICY, licensed_manual, manual_edition, manual_title
 from catalog import opaque_id
 from cheats import field, identity as cheat_identity, parse_cht
 from collect_native_evidence import directory
@@ -566,10 +570,54 @@ def selected_items(kind, row, providers):
                                                                or item.get('language') == provider['language'])]
 
 
+NETWORK_TIMEOUT = 8
+NETWORK_DEADLINE = 45
+WORK_DEADLINE = 900
+IDENTITY_LIMIT = 8 * 1024**3
+
+
+class IdentityFailure(ValueError):
+    pass
+
+
+class ProviderFailure(Exception):
+    def __init__(self, reason, *, transient=False, delay=0):
+        super().__init__(reason)
+        self.transient = transient
+        self.delay = delay
+
+
+def provider_failure(error, now):
+    if isinstance(error, HTTPError):
+        code = error.code
+        delay = 0
+        try:
+            value = error.headers.get('Retry-After', '') if error.headers else ''
+            delay = (int(value) if re.fullmatch(r'[0-9]{1,8}', value)
+                     else int(parsedate_to_datetime(value).timestamp() - now))
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+        finally:
+            error.close()
+        transient = code in (408, 425, 429) or 500 <= code < 600
+        reason = 'Provider rate limit (HTTP 429)' if code == 429 else f'Provider HTTP {code}'
+        return ProviderFailure(reason, transient=transient, delay=max(0, min(delay, 3600)))
+    cause = error.reason if isinstance(error, URLError) else error
+    if isinstance(cause, TimeoutError):
+        return ProviderFailure('Provider network timeout', transient=True)
+    if isinstance(cause, socket.gaierror):
+        return ProviderFailure('Provider DNS failure', transient=True)
+    if isinstance(cause, ssl.SSLError):
+        return ProviderFailure('Provider TLS failure', transient=True)
+    if isinstance(cause, (OSError, HTTPException)) or isinstance(error, URLError):
+        return ProviderFailure('Provider connection failure', transient=True)
+    return ProviderFailure('Provider response invalid')
+
+
 def open_item(url):
     return build_opener(ProxyHandler({}), ArchivePdfRedirect()).open(
         Request(url, headers={'User-Agent': 'Arcade-Companion/1', 'Accept-Encoding': 'identity'}),
-        timeout=0.75)
+        timeout=NETWORK_TIMEOUT)
 
 
 def read_json(path, limit):
@@ -959,7 +1007,8 @@ class Scrapers:
         self.cycles = {}
         self.hashes = {}
         self.next_request = 0
-        self.provider_backoff = {}
+        self.network_thread = None
+        self.rate_limits = {}
         self.last_report = {}
         self.report_after = {}
         self.pending_reports = {}
@@ -1093,7 +1142,7 @@ class Scrapers:
                             and provider.get('url') == 'https://archive.org/details/arcademanuals'
                             and (not provider['systems'] or target[0] in provider['systems'])]
                 candidates = [provider for provider in providers or ()
-                              if provider['adapter'] == 'retrokit-metadata' and provider['url'] == RETROKIT_URL
+                              if target[0] in RETROKIT_SYSTEMS and provider['adapter'] == 'retrokit-metadata' and provider['url'] == RETROKIT_URL
                               and (not provider['systems'] or target[0] in provider['systems'])]
                 if (edition and eligible) or (field(title, 240) and candidates):
                     discovery[target] = edition, eligible if edition else [], candidates, title
@@ -1138,7 +1187,7 @@ class Scrapers:
         if kind == 'manual' and any(p.get('adapter') == 'retrokit-metadata' for p in providers or ()):
             if stamp[-1] is None:
                 index_status += ' RetroKit source index missing.'
-        cycle = {'catalog': catalog, 'targets': targets, 'index': index, 'position': 0,
+        cycle = {'retryAt': 0, 'retries': 0, 'catalog': catalog, 'targets': targets, 'index': index, 'position': 0,
                  'request': control['request'], 'completed': completed, 'discovery': discovery,
                  'manual': control['request'] != completed, 'sourceStamp': stamp,
                  'next': self.clock() + CYCLE_SECONDS, 'history': history, 'state': state, 'outcomes': {},
@@ -1191,6 +1240,8 @@ class Scrapers:
             if cycle['position'] >= len(cycle['targets']):
                 cycle['manual'] = False
                 continue
+            if cycle['retryAt'] > self.clock():
+                continue
             if not cycle['manual'] and not control['automatic']:
                 continue
             self.turn = (KINDS.index(kind) + 1) % len(KINDS)
@@ -1215,8 +1266,10 @@ class Scrapers:
                     nonlocal last
                     if kind in self.pending_reports:
                         self.progress(kind, *self.pending_reports[kind])
-                    if self.stop.is_set() or self.view() is not view or self.clock() - start >= 120:
+                    if self.stop.is_set() or self.view() is not view:
                         raise Pause('work interrupted')
+                    if self.clock() - start >= WORK_DEADLINE:
+                        raise ProviderFailure('Scraper work deadline exceeded', transient=True)
                     if force or self.clock() - last >= 0.20:
                         if self.guard() != witness:
                             raise Pause('cabinet activity changed')
@@ -1239,24 +1292,44 @@ class Scrapers:
                 cycle.update(state=str(error), activity='')
                 self.progress(kind, str(error), cycle)
                 return
-            except (OSError, ValueError, KeyError, sqlite3.Error):
-                result = 'unavailable'
+            except ProviderFailure as error:
+                result = str(error)
+                if error.transient:
+                    cycle['retries'] = min(7, cycle['retries'] + 1)
+                    delay = max(error.delay, min(900, 5 * 2 ** (cycle['retries'] - 1)))
+                    result += f' · retry in {delay} s'
+                    cycle.update(retryAt=self.clock() + delay, state=result)
+                    self.add_event(cycle, result)
+                    self.progress(kind, result, cycle, force=True)
+                    return
+            except IdentityFailure as error:
+                result = str(error)
+            except sqlite3.Error:
+                result = 'Scraper storage database unavailable'
+            except OSError:
+                result = 'Scraper storage I/O failed'
+            except (ValueError, KeyError):
+                result = 'Scraper data invalid'
+            cycle.update(retries=0, retryAt=0)
             cycle['position'] += 1
-            outcome = result.split(' · ', 2)[0] if row is None else result
+            outcome = result.split(' · ', 1)[0]
             category = self.outcome_category(outcome)
             cycle['outcomes'][category] = cycle['outcomes'].get(category, 0) + 1
-            event = {'state': result[:180], 'game': cycle['current'], 'source': cycle['source'],
-                     'time': int(self.now())}
+            self.add_event(cycle, result)
             if cycle['position'] == len(cycle['targets']):
                 cycle['manual'] = False
                 cycle['completed'] = control['request']
                 cycle['next'] = self.clock() + CYCLE_SECONDS
                 result = 'pass complete · ' + result
             cycle['state'] = result
-            cycle['history'] = [*cycle['history'][-7:], event]
             cycle.update(current='', source='')
             self.progress(kind, result, cycle, force=cycle['position'] == len(cycle['targets']))
             return
+
+    def add_event(self, cycle, result):
+        event = {'state': result[:180], 'game': cycle['current'], 'source': cycle['source'],
+                 'time': int(self.now())}
+        cycle['history'] = [*cycle['history'][-7:], event]
 
     @staticmethod
     def outcome_category(outcome):
@@ -1268,7 +1341,9 @@ class Scrapers:
             return 'already acquired'
         if outcome.lower().startswith('no exact '):
             return 'no match'
-        if outcome in ('unavailable', 'retry scheduled', 'RetroKit metadata unavailable', 'Archive request failed'):
+        if (outcome.startswith(('Provider ', 'Identity ', 'Scraper ', 'Native inventory '))
+                or outcome in ('unavailable', 'retry scheduled', 'RetroKit metadata unavailable',
+                               'Archive results exceeded review limit')):
             return 'error'
         return 'blocked'
 
@@ -1285,21 +1360,83 @@ class Scrapers:
         check(True)
         self.next_request = self.clock() + interval
 
+    def network_chunks(self, url, check, limit, *, size=None):
+        # The background reader owns the connection only. The admitted worker
+        # checks activity while waiting and is the sole writer of scraper state.
+        check(True)
+        host = urlsplit(url).hostname
+        wait = self.rate_limits.get(host, 0) - self.clock()
+        if wait > 0:
+            raise ProviderFailure('Provider rate limit cooldown', transient=True, delay=int(wait) + 1)
+        if self.network_thread is not None and self.network_thread.is_alive():
+            raise ProviderFailure('Provider connection still closing', transient=True)
+        messages = Queue(maxsize=2)
+        cancelled = Event()
+
+        def send(message):
+            while not cancelled.is_set():
+                try:
+                    messages.put(message, timeout=0.1)
+                    return True
+                except Full:
+                    continue
+            return False
+
+        def read():
+            try:
+                with self.fetch(url) as response:
+                    if response.status != 200:
+                        raise HTTPError(url, response.status, '', response.headers, None)
+                    if (response.headers.get('Content-Encoding', 'identity') != 'identity'
+                            or size is not None and response.headers.get('Content-Length') not in (None, str(size))):
+                        raise ValueError('Unexpected response')
+                    remaining = limit
+                    while not cancelled.is_set():
+                        chunk = response.read1(min(CHUNK, remaining + 1))
+                        if len(chunk) > remaining:
+                            raise ValueError('Oversized response')
+                        if not chunk:
+                            if size is not None and remaining:
+                                raise ProviderFailure('Provider payload truncated', transient=True)
+                            break
+                        remaining -= len(chunk)
+                        if not send(chunk):
+                            return
+                send(None)
+            except ProviderFailure as error:
+                send(error)
+            except (OSError, ValueError, HTTPException) as error:
+                send(provider_failure(error, self.now()))
+
+        deadline = time.monotonic() + NETWORK_DEADLINE
+        self.network_thread = Thread(target=read, name='scraper-network-read', daemon=True)
+        self.network_thread.start()
+        try:
+            while True:
+                check()
+                if time.monotonic() >= deadline:
+                    raise ProviderFailure('Provider transfer deadline exceeded', transient=True)
+                try:
+                    message = messages.get(timeout=0.1)
+                except Empty:
+                    continue
+                check()
+                if message is None or isinstance(message, ProviderFailure):
+                    self.network_thread.join(timeout=0.1)
+                    if message is None:
+                        check(True)
+                        return
+                    if str(message).startswith('Provider rate limit') or message.delay:
+                        self.rate_limits[host] = self.clock() + (message.delay or 60)
+                        message.delay = message.delay or 60
+                    raise message
+                yield message
+        finally:
+            cancelled.set()
+
     def metadata(self, url, check, interval):
         self.request_slot(check, interval)
-        payload = bytearray()
-        limit = 1024 * 1024
-        with self.fetch(url) as response:
-            if response.status != 200 or response.headers.get('Content-Encoding', 'identity') != 'identity':
-                raise ValueError('Unexpected source metadata response')
-            while len(payload) <= limit:
-                check()
-                chunk = response.read1(min(CHUNK, limit + 1 - len(payload)))
-                if not chunk:
-                    check(True)
-                    return bytes(payload)
-                payload.extend(chunk)
-        raise ValueError('Source metadata exceeds size limit')
+        return b''.join(self.network_chunks(url, check, 1024 * 1024))
 
     def retrokit_sources(self, check):
         manifest = self.root / 'retrokit-sources.json'
@@ -1356,14 +1493,9 @@ class Scrapers:
         candidate = self.retrokit_candidate(target, edition, title, retrokit, cycle['retrokit'])
         if not providers:
             return candidate or 'no supported manual source'
-        if self.provider_backoff.get('manual', 0) > self.now():
-            return candidate or 'retry scheduled'
-        path = Path(target[1])
         stamps = self.identity_stamps((target[1],))
-        digest = self.file_hash(path, check)
         saw_exact = False
         search_limited = False
-        source_error = False
         for provider in providers:
             self.report_source('manual', provider['id'])
             interval = max(REQUEST_INTERVAL, 60 / (provider['rate_limit'] or 12))
@@ -1372,11 +1504,10 @@ class Scrapers:
             try:
                 search = parse_response(self.metadata(request, check, interval),
                                         provider_id=provider['id'], game_id=game)
-                if search['start'] or search['total'] > MAX_RESULTS:
+                if search['start'] or search['total'] != len(search['candidates']) or search['total'] > MAX_RESULTS:
                     search_limited = True
                     continue
-                hits = [hit for hit in search['candidates']
-                        if hit['title'] in (edition + ' Manual', edition + ' - Manual')]
+                hits = [hit for hit in search['candidates'] if manual_title(hit['title'], edition)]
                 saw_exact |= bool(hits)
                 if len(hits) > 4:
                     return 'ambiguous Archive results'
@@ -1388,32 +1519,32 @@ class Scrapers:
                     item = licensed_manual(metadata, identifier, target[0], edition, provider['language'])
                     if item and approved_url('manual', item['url']):
                         items.append(item)
-            except HTTPError as error:
-                error.close()
-                if error.code in (429, 503):
-                    self.provider_backoff['manual'] = self.now() + 900
-                    return 'retry scheduled'
-                source_error = True
-                continue
+            except ValueError as error:
+                raise ProviderFailure('Provider metadata invalid', transient=True) from error
+            if len(items) > 1:
+                return 'ambiguous licensed Archive manuals'
             if len(items) == 1:
                 if self.identity_stamps((target[1],)) != stamps:
                     raise Pause('edition changed during discovery')
-                row = dict(system=target[0], romSha256=digest, edition=edition,
-                           items=[(items[0], interval)])
+                row = dict(system=target[0], edition=edition, items=[(items[0], interval)])
                 return self.process('manual', game, target, row, catalog, check, source_stamp,
-                                    automatic_source=True)
-        if source_error:
-            return 'Archive request failed'
+                                    automatic_source=True, discovered_stamps=stamps)
         if search_limited:
             return 'Archive results exceeded review limit'
         if saw_exact:
             return 'Archive candidate · rights, identity or file unresolved'
         return candidate or 'no exact Archive metadata match'
 
-    def file_hash(self, path, check):
+    def identity_hash(self, path, check):
+        try:
+            return self.file_hash(Path(path), check, limit=IDENTITY_LIMIT)
+        except OSError as error:
+            raise IdentityFailure('Identity file unavailable') from error
+
+    def file_hash(self, path, check, *, limit=256 * 1024 * 1024):
         with regular_file(path) as (stream, stamp):
-            if stamp[2] > 256 * 1024 * 1024:
-                raise ValueError('Identity file exceeds verification limit')
+            if stamp[2] > limit:
+                raise IdentityFailure('Identity file exceeds verification limit')
             key = path, stamp
             if key in self.hashes:
                 return self.hashes[key]
@@ -1422,10 +1553,10 @@ class Scrapers:
                 check()
                 hasher.update(chunk)
             if stamp != file_stamp(os.fstat(stream.fileno())):
-                raise ValueError('Identity file changed')
+                raise IdentityFailure('Identity file changed')
         with regular_file(path) as (_, visible):
             if visible != stamp:
-                raise ValueError('Identity file replaced')
+                raise IdentityFailure('Identity file replaced')
         if len(self.hashes) >= 1024:
             self.hashes.clear()
         self.hashes[key] = hasher.hexdigest()
@@ -1438,97 +1569,94 @@ class Scrapers:
         result = installed_document_inventory(projection, game, target,
                                               'nativeManual' if kind == 'manual' else 'nativeTips',
                                               check, self.gamelist)
+        if result.state in ('unknown', 'incomplete'):
+            return 'Native inventory ' + result.state, None
         if result.state != 'missing' or kind == 'manual':
             return result.state, result.witness
         scope_stamps = {}
-        for name, scope in row['nativeScopes'].items():
-            fd = directory(Path(name))
-            try:
-                stamp = file_stamp(os.fstat(fd))
-                unrelated, matching = set(scope['unrelated']), set(scope['matching'])
-                with os.scandir(fd) as entries:
-                    for entry in entries:
-                        check()
-                        if entry.name in matching:
-                            return 'native-reference', None
-                        if entry.name not in unrelated or not entry.is_file(follow_symlinks=False):
-                            return 'incomplete', None
-                with regular_directory(Path(name)) as current:
-                    if stamp != current or stamp != file_stamp(os.fstat(fd)):
-                        return 'incomplete', None
-                scope_stamps[name] = list(stamp)
-            finally:
-                os.close(fd)
+        try:
+            for name, scope in row['nativeScopes'].items():
+                fd = directory(Path(name))
+                try:
+                    stamp = file_stamp(os.fstat(fd))
+                    unrelated, matching = set(scope['unrelated']), set(scope['matching'])
+                    with os.scandir(fd) as entries:
+                        for entry in entries:
+                            check()
+                            if entry.name in matching:
+                                return 'native-reference', None
+                            if entry.name not in unrelated or not entry.is_file(follow_symlinks=False):
+                                return 'Native inventory incomplete', None
+                    with regular_directory(Path(name)) as current:
+                        if stamp != current or stamp != file_stamp(os.fstat(fd)):
+                            return 'Native inventory incomplete', None
+                    scope_stamps[name] = list(stamp)
+                finally:
+                    os.close(fd)
+        except (OSError, ValueError):
+            return 'Native inventory unavailable', None
         return 'missing', {**result.witness, 'cheats': scope_stamps}
 
-    def process(self, kind, game, target, row, catalog, check, source_stamp, *, automatic_source=False):
+    def process(self, kind, game, target, row, catalog, check, source_stamp, *,
+                automatic_source=False, discovered_stamps=None):
         approval = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+        if self.entry(kind, game, target, None if automatic_source else approval):
+            return 'existing supplemental file'
         native, witness = self.native_state(kind, game, target, row, catalog, check)
         if native != 'missing':
-            self.record(kind, game, target, native, approval)
             return native
-        identity_files = {target[1]: row['romSha256']}
+        expected_digests = [(target[1], row.get('romSha256'))]
         if kind == 'cheat':
-            identity_files.update(row['runtime']['files'])
-        stamps = self.identity_stamps(identity_files)
-        if self.file_hash(Path(target[1]), check) != row['romSha256']:
-            self.record(kind, game, target, 'edition changed', approval)
-            return 'edition changed'
-        if kind == 'cheat' and any(self.file_hash(Path(path), check) != pin
-                                   for path, pin in row['runtime']['files'].items()):
-            self.record(kind, game, target, 'runtime changed', approval)
-            return 'runtime changed'
-        with self.database() as db:
-            previous = db.execute('SELECT approval, retry, ready FROM results WHERE kind=? AND game=?',
-                                  (kind, game)).fetchone()
-        if self.entry(kind, game, target, approval):
-            return 'existing supplemental file'
-        if (self.provider_backoff.get(kind, 0) > self.now()
-                or previous and previous[0] == approval and previous[2] > self.now()):
-            return 'retry scheduled'
-        old_retries = previous[1] if previous and previous[0] == approval else 0
-        if self.identity_stamps(identity_files) != stamps:
+            expected_digests.extend(row['runtime']['files'].items())
+        stamps = self.identity_stamps(dict(expected_digests))
+        if discovered_stamps is not None and discovered_stamps != stamps:
+            raise Pause('edition changed during discovery')
+        identity_digests = {}
+        for path, expected in expected_digests:
+            if path not in identity_digests:
+                identity_digests[path] = self.identity_hash(path, check)
+            if expected is not None and expected != identity_digests[path]:
+                return 'Identity edition changed' if path == target[1] else 'Identity runtime changed'
+        if self.identity_stamps(stamps) != stamps:
             raise Pause('identity changed')
 
         def still_missing():
             nonlocal witness
-            if self.source_stamp(kind) != source_stamp or self.identity_stamps(identity_files) != stamps:
+            if self.source_stamp(kind) != source_stamp or self.identity_stamps(stamps) != stamps:
                 return False
             native, witness = self.native_state(kind, game, target, row, catalog, check)
             return native == 'missing'
 
+        failure = None
         for item, interval in row['items']:
             if not automatic_source:
                 self.report_source(kind, provider_id(kind, item))
             try:
+                cached = self.archive_payload(game, target, item) if automatic_source else None
                 digest, size, stamp, public, downloaded = self.retrieve(
-                    kind, row, item, check, still_missing, interval)
-            except HTTPError as error:
-                error.close()
-                if error.code == 429 or error.code == 503 and error.headers.get('Retry-After'):
-                    delay = error.headers.get('Retry-After', '')
-                    delay = int(delay) if delay.isascii() and delay.isdigit() and len(delay) <= 8 else 900
-                    retry = min(8, old_retries + 1)
-                    ready = self.now() + max(60, min(delay, 86400))
-                    self.record(kind, game, target, 'retry scheduled', approval, retry=retry, ready=ready)
-                    self.provider_backoff[kind] = ready
-                    return 'retry scheduled'
+                    kind, row, item, check, still_missing, interval, cached=cached)
+            except ProviderFailure as error:
+                if error.transient:
+                    raise
+                failure = error
                 continue
-            except (OSError, ValueError):
+            except ValueError:
+                failure = ProviderFailure('Provider payload validation failed')
                 continue
             self.record(kind, game, target, 'stored', approval, digest, size, public,
                         {'payload': stamp, 'identity': stamps, 'source': source_stamp[0], 'native': witness,
-                         **({'policy': MANUAL_POLICY} if automatic_source else {})})
+                         **({'policy': MANUAL_POLICY, 'archiveSha1': item['sha1'],
+                             'romSha256': identity_digests[target[1]]}
+                            if automatic_source else {})})
             if not downloaded:
                 return 'existing supplemental file'
             if (cycle := self.cycles.get(kind)) is not None:
                 cycle['bytes'] += size
                 cycle['lastSuccess'] = int(self.now())
             return 'stored'
-        retry = min(8, old_retries + 1)
-        self.record(kind, game, target, 'retry scheduled', approval,
-                    retry=retry, ready=self.now() + min(86400, 60 * 2 ** retry))
-        return 'retry scheduled'
+        if failure:
+            raise failure
+        return 'No approved provider item'
 
     def record(self, kind, game, target, state, approval, digest=None, size=None, public=None, stamp=None,
                retry=0, ready=0):
@@ -1540,8 +1668,24 @@ class Scrapers:
     def payload(self, digest):
         return self.payload_dir / (digest + '.content')
 
-    def retrieve(self, kind, row, item, check, missing, interval):
-        digest, size = item.get('sha256'), item['bytes']
+    def archive_payload(self, game, target, item):
+        with self.database() as db:
+            record = db.execute(
+                "SELECT digest, stamp FROM results WHERE kind='manual' AND game=? "
+                "AND target=? AND state='stored' AND size=?", (game, json.dumps(target), item['bytes'])
+            ).fetchone()
+        if record and digest_field(record[0]):
+            receipt = json.loads(record[1])
+            if isinstance(receipt, dict) and receipt.get('archiveSha1') == item['sha1']:
+                try:
+                    with regular_file(self.payload(record[0])) as (_, stamp):
+                        if list(stamp) == receipt.get('payload'):
+                            return record[0]
+                except OSError:
+                    pass
+
+    def retrieve(self, kind, row, item, check, missing, interval, *, cached=None):
+        digest, size = item.get('sha256') or cached, item['bytes']
         path = self.payload(digest) if digest else None
         stage = self.payload_dir / STAGE
         if self.storage is None:
@@ -1561,25 +1705,15 @@ class Scrapers:
                 source = stage
                 staging = True
                 writer = self.storage.stage(size) if self.storage else self.local_stage(stage)
-                with writer as stream, self.fetch(item['url']) as response:
-                    if (response.status != 200 or response.headers.get('Content-Encoding', 'identity') != 'identity'
-                            or response.headers.get('Content-Length') not in (None, str(size))):
-                        raise ValueError('Unexpected source response')
-                    remaining = size
-                    while remaining:
-                        check()
-                        chunk = response.read1(min(CHUNK, remaining))
-                        if not chunk:
-                            raise ValueError('Truncated source payload')
+                with writer as stream, closing(self.network_chunks(item['url'], check, size, size=size)) as chunks:
+                    for chunk in chunks:
                         stream.write(chunk)
-                        remaining -= len(chunk)
-                    check()
-                    if response.read1(1):
-                        raise ValueError('Oversized source payload')
             if self.storage is not None:
                 self.storage.verify()
             actual = self.file_hash(source, check)
-            if digest is None:
+            if digest is not None and actual != digest:
+                raise ValueError('Source hash mismatch')
+            if 'sha1' in item:
                 checksum = hashlib.sha1()
                 with regular_file(source) as (stream, _):
                     while chunk := stream.read(CHUNK):
@@ -1589,8 +1723,6 @@ class Scrapers:
                     raise ValueError('Archive file checksum mismatch')
                 digest = actual
                 path = self.payload(digest)
-            elif actual != digest:
-                raise ValueError('Source hash mismatch')
             with regular_file(source) as (stream, stamp):
                 if stamp[2] != size:
                     raise ValueError('Wrong source size')
@@ -1671,8 +1803,11 @@ class Scrapers:
     def identity_stamps(paths):
         stamps = {}
         for path in paths:
-            with regular_file(Path(path)) as (_, stamp):
-                stamps[path] = list(stamp)
+            try:
+                with regular_file(Path(path)) as (_, stamp):
+                    stamps[path] = list(stamp)
+            except (OSError, ValueError) as error:
+                raise IdentityFailure('Identity file unavailable') from error
         return stamps
 
     def entry(self, kind, game, target, approval=None):
