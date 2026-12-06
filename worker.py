@@ -90,7 +90,9 @@ OFFER_V2 = 'arcade-pi-update-v2'
 VERSION = re.compile(r'(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:-rc\.([1-9][0-9]{0,5}))?')
 PROVIDER_PATHS = {SETTINGS + '/manual-sources': 'manual', SETTINGS + '/cheat-sources': 'cheat'}
 ADMIN_PATHS = tuple(SECTIONS)
-PROVIDER_WRITES = ('add', 'edit', 'disable', 'delete', 'reorder')
+SCRAPER_WRITES = ('scraper-run', 'scraper-auto-on', 'scraper-auto-off')
+PROVIDER_WRITES = ('add', 'edit', 'disable', 'delete', 'reorder', *SCRAPER_WRITES)
+SCRAPER_ROOT = PRIVATE.parent / 'arcade-scrapers'
 PROVIDER_REQUEST_LIMIT = 16384
 WIRE_LIMIT = PROVIDER_REQUEST_LIMIT + 1024
 PROVIDER_RESULT_LIMIT = 131072
@@ -580,6 +582,64 @@ def call_provider(request):
     return view
 
 
+def prepare_scrapers(web_uid, web_gid):
+    SCRAPER_ROOT.mkdir(mode=0o755, exist_ok=True)
+    service.require_private_directory(SCRAPER_ROOT, 0o755)
+    data = SCRAPER_ROOT / 'files'
+    try:
+        data.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    else:
+        os.chown(data, web_uid, web_gid)
+    info = data.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != web_uid or info.st_gid != web_gid
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError('Scraper data directory ownership differs from web identity')
+
+
+def scraper_providers(capability, view=None):
+    """Export Settings order and dispatch preferences without exposing its database."""
+    path = SCRAPER_ROOT / (capability + '-providers.json')
+    if view is None:
+        service.atomic(path, b'[]', mode=0o644)
+        return
+    rows = []
+    for row in view['rows']:
+        config = row['config']
+        if row['id'] != 'screenscraper' and config['enabled']:
+            rows.append({'id': row['id'], **{key: config[key] for key in
+                         ('url', 'adapter', 'systems', 'language', 'rate_limit')}})
+    encoded = json.dumps(rows).encode()
+    try:
+        if bounded(path, PROVIDER_RESULT_LIMIT) == encoded:
+            return
+    except FileNotFoundError:
+        pass
+    service.atomic(path, encoded, mode=0o644)
+
+
+def scraper_control(capability, action='list'):
+    path = SCRAPER_ROOT / (capability + '-control.json')
+    try:
+        config = json.loads(bounded(path, 4096))
+    except FileNotFoundError:
+        config = {'automatic': True, 'request': ''}
+    if action != 'list':
+        if action == 'scraper-run':
+            config['request'] = secrets.token_urlsafe(32)
+        else:
+            config['automatic'] = action == 'scraper-auto-on'
+        service.atomic(path, json.dumps(config).encode(), mode=0o644)
+        return
+    report = {}
+    try:
+        report = json.loads(bounded(SCRAPER_ROOT / 'files' / (capability + '-progress.json'), 8192))
+    except (OSError, ValueError):
+        pass
+    return {'automatic': config['automatic'], 'report': report if isinstance(report, dict) else {}}
+
+
 class PasswordAccess:
     def __init__(self):
         self.sessions = {}
@@ -752,10 +812,25 @@ class Controller:
                         raise ValueError('Source is already at the end of its range.')
                     order[position], order[neighbor] = order[neighbor], order[position]
                     request = {**listing, 'operation': 'reorder', 'order': order, 'nonce': request['nonce']}
-                call_provider(request)
+                if action in SCRAPER_WRITES:
+                    scraper_control(capability, action)
+                else:
+                    if SCRAPER_ROOT.is_dir():
+                        scraper_providers(capability)
+                    try:
+                        call_provider(request)
+                    finally:
+                        try:
+                            if SCRAPER_ROOT.is_dir():
+                                scraper_providers(capability, call_provider(listing))
+                        except (OSError, ValueError, subprocess.SubprocessError):
+                            pass  # Disabled snapshot stays fail-closed until the next list.
                 # Redirect after commit. A failed refresh must not look like a failed write.
                 return {'saved': True}
             view = call_provider(listing)
+            if SCRAPER_ROOT.is_dir():
+                scraper_providers(capability, view)
+            view['scraper'] = scraper_control(capability)
         nonces = {operation: secrets.token_urlsafe(32) for operation in PROVIDER_WRITES}
         self.provider_offers[capability] = (time.monotonic() + 120, current, nonces,
                                            movable_sources(view.get('rows', [])))
@@ -1169,7 +1244,7 @@ def provider_page(capability, view):
             return (f'<label class="settings-field">{label}<input type="{kind}" name="config_{key}"'
                     f' value="{escape(value)}" {constraints}></label>')
 
-        adapters = ('official-api', 'archive-api', 'catalog-index', 'fixture') if capability == 'manual' else (
+        adapters = ('official-api', 'archive-api', 'retrokit-metadata', 'catalog-index', 'fixture') if capability == 'manual' else (
             'cheat-reference', 'libretro-snapshot', 'fbneo-snapshot', 'pugsy-xml-snapshot', 'fixture')
         options = ''.join(f'<option value="{adapter}"'
                           + (' selected' if config['adapter'] == adapter else '')
@@ -1184,13 +1259,70 @@ def provider_page(capability, view):
                 + field('rate_limit', 'Requests per minute', 'number', 'min="1" max="60000"')
                 + '</div>')
 
+    scraper = view.get('scraper', {})
+    report = scraper.get('report', {})
+    label = capability.title()
+    automatic = scraper.get('automatic', True)
+    history = ''
+    if isinstance(report.get('history'), list):
+        for event in reversed(report['history'][-8:]):
+            if isinstance(event, dict) and type(event.get('time')) is int and 0 <= event['time'] <= 4102444800:
+                stamp = time.strftime('%Y-%m-%d %H:%M', time.localtime(event['time']))
+                history += f'<li>{stamp} · {escape(str(event.get("state", "")))}</li>'
+    outcomes = report.get('outcomes', {})
+    summary = ''
+    if isinstance(outcomes, dict):
+        summary = ''.join(f'<li>{escape(state)} · {count}</li>' for state, count in outcomes.items()
+                          if type(count) is int and count > 0)
+
+    def changes_input(changes):
+        return f'<input type="hidden" name="changes" value="{escape(json.dumps(changes))}">'
+
+    libretro_url = 'https://github.com/libretro/libretro-database'
+    retrokit_url = 'https://archive.org/details/retrokit-manuals'
+    scraper_panel = ''
+    if all(action in nonces for action in SCRAPER_WRITES):
+        scraper_panel = (
+            f'<section class="settings-panel"><h2>{label} scraper</h2>'
+            + settings_facts([('Automatic', 'On' if automatic else 'Off'),
+                              ('Progress', str(report.get('state', 'Waiting for web worker'))),
+                              ('Games checked', f"{report.get('checked', 0)} / {report.get('total', 0)}")])
+            + '<div class="settings-actions">'
+            + form('scraper-run', '', label=f'Run {label} Scraper')
+            + form('scraper-auto-off' if automatic else 'scraper-auto-on', '',
+                   label='Turn automatic off' if automatic else 'Turn automatic on')
+            + '</div>'
+            + ('<p><a href="https://archive.org/details/retrokit-manuals">RetroKit manual catalog</a>'
+               ' reports candidates from a pinned source index. Enable Internet Archive '
+               'below to look for eligible direct PDFs.</p>' if capability == 'manual' else
+               '<p>Libretro discovery uses a prepared source index. Downloads require an exact runtime '
+               'match, item rights and a fresh native inventory gap.</p>')
+            + (f'<details><summary>Pass results</summary><ul>{summary}</ul></details>' if summary else '')
+            + (f'<details><summary>Recent activity</summary><ul>{history}</ul></details>' if history else '')
+            + '</section>')
     cards = []
     for row in rows:
         provider_id, config = row['id'], row['config']
         name = escape(config['name'])
         native = provider_id == 'screenscraper'
         status = 'Native reference' if native else ('Enabled' if config['enabled'] else 'Disabled')
-        review = (config.get('access_status') or 'unreviewed').replace('_', ' ').capitalize()
+        archive = (config['adapter'] == 'archive-api'
+                   and config['url'] == 'https://archive.org/details/arcademanuals'
+                   and config.get('access_status') == 'api_metadata_only')
+        libretro = (config['adapter'] == 'cheat-reference' and config['url'] == libretro_url
+                    and config.get('access_status') == 'unreviewed')
+        enable = {'enabled': True}
+        if libretro:
+            enable.update(access_status='api_metadata_only',
+                          access_notes='Pinned member metadata. Downloads require separate item approval.',
+                          access_evidence='docs/PROVIDER_ACCESS_REVIEW.md')
+        metadata = config.get('access_status') == 'api_metadata_only' and (
+            config['adapter'], config['url']) in {
+                ('retrokit-metadata', retrokit_url),
+                ('cheat-reference', libretro_url),
+            }
+        review = ('Public metadata and licensed PDFs' if archive else
+                  (config.get('access_status') or 'unreviewed').replace('_', ' ').capitalize())
         controls = 'Pinned' if native else ''
         editor = ''
         if nonces and not native:
@@ -1204,7 +1336,9 @@ def provider_page(capability, view):
             editor = (
                 f'<details class="source-editor"><summary aria-label="Edit {name}">Edit</summary>'
                 f'{form("edit", config_inputs(config), provider_id, "Save changes")}'
-                + (form('disable', '', provider_id, 'Disable source') if config['enabled'] else '')
+                + (form('disable', '', provider_id, 'Disable source') if config['enabled'] else
+                   form('edit', changes_input(enable), provider_id, 'Enable source')
+                   if archive or metadata or libretro else '')
                 + '<details class="source-remove"><summary>Remove source</summary>'
                 + form('delete', '<label class="settings-check"><input type="checkbox" name="confirmed" '
                        'value="yes" required>Confirm removal</label>', provider_id, 'Remove source')
@@ -1228,10 +1362,18 @@ def provider_page(capability, view):
         add = ('<details class="settings-panel"><summary>Add source</summary>'
                '<p>New sources are saved disabled.</p>'
                + form('add', config_inputs(defaults), label='Add source') + '</details>')
+        if capability == 'manual' and not any(row['config']['url'] == retrokit_url
+                                              and row['config']['adapter'] == 'retrokit-metadata' for row in rows):
+            changes = dict(name='RetroKit / ManualKit', url=retrokit_url, adapter='retrokit-metadata',
+                           priority=100, enabled=True, access_status='api_metadata_only',
+                           access_notes='Pinned public source TSV metadata for candidate review.',
+                           access_evidence='docs/RETROKIT_MANUAL_PROVIDER_REVIEW.md')
+            add += '<div class="settings-panel">' + form(
+                'add', changes_input(changes), label='Add RetroKit candidate source') + '</div>'
     return settings_page(path, (
         '<p class="settings-intro">Recalbox sources take priority. Supplemental content requires '
         'a verified gap in the native inventory and an approved source.</p>'
-        + settings_message(view.get('message', '')) + table + add
+        + settings_message(view.get('message', '')) + scraper_panel + table + add
         + f'<a class="secondary" href="{path}">Refresh sources</a>'), view)
 
 
@@ -1354,6 +1496,10 @@ class OperatorHandler(BaseHTTPRequestHandler):
         self.reply(409 if view.get('error') else 200, view)
 
     def do_GET(self):
+        # This route exists only on the existing web-UID Unix socket.
+        if self.path == '/internal/scraper-activity' and self.exact_host():
+            result = self.exchange({'scraper_activity': True})
+            return self.respond(200, json.dumps(result).encode())
         if (self.path not in ADMIN_PATHS or not self.exact_host()
                 or self.headers.get_all('Origin') not in (None, [ORIGIN])):
             return self.reply(403, {'message': 'Settings request rejected.'})
@@ -1554,6 +1700,15 @@ def serve_request(channel, access, launch=None):
         if len(request) > WIRE_LIMIT:
             raise ValueError('Oversized operator request')
         decoded = json.loads(request, object_pairs_hook=unique_object)
+        if decoded == {'scraper_activity': True}:
+            result = {}
+            if launch is not None and time.monotonic() >= launch.next_request:
+                try:
+                    result['generation'] = activity()
+                except (OSError, ValueError, KeyError, StopIteration):
+                    pass
+            channel.send(json.dumps(result).encode())
+            return True
         if isinstance(decoded, dict) and set(decoded) == {'launch'} and launch is not None:
             args = decoded['launch']
             result = launch.request(args.get('rom'), args.get('expires')) if isinstance(args, dict) else {
@@ -1657,7 +1812,19 @@ def run(*, preview=False):
         try:
             with OperatorServer(str(SETTINGS_SOCKET), OperatorHandler) as server:
                 dedicated = service.update_identity()
-                web_uid = service.UPDATE_UID if dedicated else pwd.getpwnam('nobody').pw_uid
+                account = pwd.getpwnam('nobody') if not dedicated else None
+                web_uid = service.UPDATE_UID if dedicated else account.pw_uid
+                web_gid = service.UPDATE_GID if dedicated else account.pw_gid
+                try:
+                    prepare_scrapers(web_uid, web_gid)
+                    for capability in PROVIDER_PATHS.values():
+                        listing = dict(family='providers', capability=capability, operation='list')
+                        try:
+                            scraper_providers(capability, call_provider(listing))
+                        except (OSError, ValueError, subprocess.SubprocessError):
+                            scraper_providers(capability)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    print(f'Scrapers unavailable: {error}', file=sys.stderr)
                 os.chmod(SETTINGS_SOCKET, 0o600)
                 os.chown(SETTINGS_SOCKET, web_uid, 0)
                 root, child = socket.socketpair(type=socket.SOCK_SEQPACKET)

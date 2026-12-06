@@ -2,10 +2,10 @@
   "schema": "arcade-unified-runtime-resources-v1",
   "inventory_status": "partial_source_review",
   "static_import_review": {
-    "method": "Recursive Python AST import-closure review from the LCD monitor and web app entrypoints, resolving local component and shared modules. The LCD closure includes the native document adapter and optional USB worker and link.",
+    "method": "Recursive Python AST import-closure review from the LCD monitor and web app entrypoints, resolving local component and shared modules. Counts include the entrypoints and shared package initializer. RetroKit metadata parsing is part of the allowlisted supplemental maintenance module. The review CLI is development tooling. The LCD closure includes the native document adapter and optional USB worker and link.",
     "local_module_counts": {
-      "lcd": 21,
-      "web": 26
+      "lcd": 24,
+      "web": 30
     },
     "all_reachable_local_modules_in_explicit_bundle_allowlist": true,
     "non_standard_imports": {
@@ -220,6 +220,19 @@
         "previews/optimized-<game>.png": "Optional pilot artwork preview. Skipped when missing.",
         "previews/<game>-moves-b154.png": "Optional pilot guide preview. Skipped when missing."
       }
+    },
+    {
+      "id": "web-installed-scraper-state",
+      "kind": "private_local_storage",
+      "reason": "Keeps scraper controls, provider exports, reviewed inputs, progress and receipts on the overlay. Stores bulk content and staging on the main share outside releases.",
+      "paths": ["/overlay/arcade-scrapers", "/overlay/arcade-scrapers/files", "/recalbox/share/arcade-unified-scraper-payloads"],
+      "permissions": "The Settings owner provisions the existing overlay parent and web-UID/GID-owned 0700 metadata directory. The dedicated payload directory uses the verified root-mapped exFAT 0755 directory and 0644 file semantics. The dropped web UID reads payloads and requests bounded staging and digest publication over an inherited socketpair. The owner writer accepts no caller paths.",
+      "dependencies": "The existing writable trusted-share mount verifier checks the exact local exFAT source and mountpoint. The existing Unix Settings socket supplies reviewed menu and process samples. Python standard library SQLite, urllib and TLS trust roots remain required.",
+      "limits": "One in-web scraper scheduler and one staged payload. The owner writer enforces a decimal 50 GB aggregate ceiling and a 15 percent free-space floor plus reserve on the destination. New receipt databases have a 4 MiB SQLite page limit.",
+      "degradation": "Missing or replaced payload storage denies acquisition and supplemental reads. Existing legacy overlay content is retained for rollback. Web native-library paths and LCD supervision remain independent of the payload writer.",
+      "status": "fixture-tested with modeled mount metadata and permissions; physical acceptance pending",
+      "must_not_bundle": true,
+      "source": "web/app.py; web/supplemental_maintenance.py; web/persistent_state.py; deployment/persistent_update.py"
     },
     {
       "id": "web-artwork-and-manual-storage",

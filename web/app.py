@@ -13,7 +13,7 @@ import secrets
 import signal
 import socket
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from time import monotonic
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,6 +21,7 @@ from socketserver import TCPServer
 from threading import BoundedSemaphore
 from urllib.parse import parse_qsl, urlsplit
 
+from cabinet_contract import MaintenanceObserver
 from catalog import Catalog, ROOT, SIBLING
 from cheats import ImportedCheatView, load_inventory
 from document_manager import DocumentQueue
@@ -29,9 +30,12 @@ from installed_gamelists import load as load_installed_gamelists
 from launch import FakeAdapter, Launcher, LaunchError
 from manuals import BUDGET, ManualStore
 from native_documents import MIN_FREE_PERCENT, NativeDocuments, enforce_budget, has_headroom, read_approvals
+from native_inventory import Inventory
 from provider_admin import ProviderAdmin
 from persistent_state import add_arguments, private_state_dir, selected_state, local_key as state_key
 from shared_media import DOCUMENTS, SharedMedia, open_media, shared_route
+from supplemental_maintenance import (InstalledDiscovery, InstalledDocumentMaintenance,
+                                      LIMITS as SCRAPER_LIMITS, Scrapers, Settings, SharePayloads, regular_file)
 
 STATIC = {'/': ('index.html', 'text/html; charset=utf-8'),
           '/style.css': ('style.css', 'text/css; charset=utf-8'),
@@ -61,6 +65,20 @@ class SettingsConnection(HTTPConnection):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(self.timeout)
         self.sock.connect(SETTINGS_SOCKET)
+
+
+def scraper_activity(authority):
+    backend = SettingsConnection(authority, timeout=0.75)
+    try:
+        backend.request('GET', '/internal/scraper-activity')
+        response = backend.getresponse()
+        if response.status == 200:
+            return json.loads(response.read(1024)).get('generation')
+    except (OSError, HTTPException, ValueError, AttributeError):
+        pass
+    finally:
+        backend.close()
+    return None
 
 
 class LimitedBody:
@@ -216,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
-    def stream_manual(self, item):
+    def stream_manual(self, item, storage=None):
         if not self.server.manual_slots.acquire(blocking=False):
             return self.respond(503, {'error': 'manual-transfers-busy'})
         try:
@@ -226,6 +244,11 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 return self.respond(404, {'error': 'not-found'})
             with source:
+                if storage is not None:
+                    try:
+                        storage.verify_file(source.fileno())
+                    except (OSError, ValueError):
+                        return self.respond(404, {'error': 'not-found'})
                 info = os.fstat(source.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_size != item.size or source.read(5) != b'%PDF-':
                     return self.respond(404, {'error': 'not-found'})
@@ -399,8 +422,17 @@ class Handler(BaseHTTPRequestHandler):
                                 detail.pop(kind, None)
             if documents:
                 detail.update(documents.details.get(game_id, {}))
+            scrapers = getattr(self.server, 'scrapers', None)
+            if scrapers and not detail.get('nativeManual') and not detail['localManual']:
+                if manual := scrapers.manual(game_id, catalog.targets.get(game_id)):
+                    detail['localManual'] = {'url': '/manual/' + game_id, 'edition': manual.edition,
+                                             'source': manual.source, 'rights': manual.rights,
+                                             'readability': manual.readability, 'bytes': manual.size}
             if (cheats := getattr(self.server, 'cheats', None)) and (entry := cheats.get(game_id)):
                 detail['cheats'] = entry
+            elif scrapers and not detail.get('nativeTips'):
+                if result := scrapers.entry('cheat', game_id, catalog.targets.get(game_id)):
+                    detail['cheats'] = {**result[2], 'url': '/cheat/' + game_id}
             return self.respond(200, detail)
         if documents:
             match = re.fullmatch('/shared/(' + ID + ')/(nativeManual|nativeTips)', path)
@@ -409,8 +441,38 @@ class Handler(BaseHTTPRequestHandler):
                 return self.stream_shared(match[2], entry, documents)
         if route := shared_route(url, shared):
             return self.stream_shared(*route)
-        if re.fullmatch('/manual/' + ID, path) and (manual := self.server.manuals.entries.get(path[8:])):
-            return self.stream_manual(manual)
+        if re.fullmatch('/cheat/' + ID, path):
+            game_id = path[7:]
+            scrapers = getattr(self.server, 'scrapers', None)
+            if (scrapers and game_id in catalog.targets
+                    and not (documents and documents.details.get(game_id, {}).get('nativeTips'))
+                    and (result := scrapers.entry('cheat', game_id, catalog.targets[game_id]))):
+                try:
+                    with regular_file(result[0]) as (stream, stamp):
+                        payload = stream.read(SCRAPER_LIMITS['cheat'] + 1)
+                    if stamp != result[3] or not 0 < len(payload) == result[1] <= SCRAPER_LIMITS['cheat']:
+                        raise ValueError('Cheat file changed')
+                except (OSError, ValueError):
+                    return self.respond(404, {'error': 'not-found'})
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/plain; charset=utf-8')
+                self.send_header('Content-Disposition', 'attachment; filename="reviewed-cheats.cht"')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+        if re.fullmatch('/manual/' + ID, path):
+            game_id = path[8:]
+            manual = self.server.manuals.entries.get(game_id)
+            scrapers = getattr(self.server, 'scrapers', None)
+            if (manual is None and scrapers and game_id in catalog.targets
+                    and not (documents and documents.details.get(game_id, {}).get('nativeManual'))):
+                if manual := scrapers.manual(game_id, catalog.targets[game_id]):
+                    return self.stream_manual(manual, scrapers.storage)
+            if manual:
+                return self.stream_manual(manual)
         if re.fullmatch('/art/(?:moves/)?' + ID, path) and (asset := catalog.assets.get(path[5:])):
             file, mime = asset
             try:
@@ -514,7 +576,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     def __init__(self, port, catalog, launcher, token='', manuals=None, shared=None, documents=None,
-                 admin=None, cheats=None, *, lan=None, launch_pilot=None):
+                 admin=None, cheats=None, *, lan=None, launch_pilot=None, document_activity=None):
         self.lan_read_only = lan is not None
         if self.lan_read_only and (admin is not None or launcher.adapter is not None or token):
             raise ValueError('LAN library cannot run admin or launch')
@@ -525,6 +587,10 @@ class Server(ThreadingHTTPServer):
         super().__init__((address, port), Handler)
         self.authority = address if self.lan_read_only and self.server_port == 80 else f'{address}:{self.server_port}'
         self.native_view = (catalog, shared, documents)
+        self.document_maintenance = None
+        if document_activity is not None:
+            collect, contended = document_activity
+            self.document_maintenance = InstalledDocumentMaintenance(MaintenanceObserver(collect), contended)
         self.launcher, self.token = launcher, token
         self.manuals = manuals or ManualStore(None, ())
         self.shared_slots = BoundedSemaphore(2)
@@ -558,6 +624,14 @@ class Server(ThreadingHTTPServer):
                 self.native_view = view
                 print(f'Native refresh adopted: {view[0].native["generation"]}', file=sys.stderr, flush=True)
 
+    def inventory_native_document(self, game_id, target, kind, settings):
+        """Private entry point for a caller with an accepted activity source."""
+        if self.document_maintenance is None:
+            return Inventory('observer-unavailable')
+        view = self.native_view
+        result = self.document_maintenance.step(view[0], game_id, target, kind, settings)
+        return result if self.native_view is view else Inventory('incomplete')
+
     def get_request(self):
         connection, address = super().get_request()
         connection.settimeout(5)
@@ -574,7 +648,9 @@ def catalog_for_args(args, key):
     return Catalog(args.database, key, media, args.archive_evidence)
 
 
-def main(*, launch_pilot_factory=None):
+def main(*, launch_pilot_factory=None, document_activity=None,
+         document_settings=Settings(), document_fetch=None):
+    """An installed caller may supply a cabinet collector, contention check and policy."""
     parser = argparse.ArgumentParser()
     parser.add_argument('--local-provider-admin', action='store_true')
     parser.add_argument('--allow-weak-admin-password', action='store_true')
@@ -624,7 +700,9 @@ def main(*, launch_pilot_factory=None):
             admin_hash = os.environ.get('ARCADE_ADMIN_PASSWORD_HASH', '')
             ProviderAdmin.check_password_hash(admin_hash)
         with selected_state(args, ROOT / '.state') as state:
-            run(args, parser, state, admin_hash, launch_pilot_factory=launch_pilot_factory)
+            run(args, parser, state, admin_hash, launch_pilot_factory=launch_pilot_factory,
+                document_activity=document_activity, document_settings=document_settings,
+                document_fetch=document_fetch)
     except (OSError, ValueError, sqlite3.Error) as error:
         parser.error(str(error))
 
@@ -681,7 +759,20 @@ def validate_arguments(args, parser):
             parser.error('Archive review runs independently of HTTP, audit and queue sync')
 
 
-def run(args, parser, state, admin_hash, *, launch_pilot_factory=None):
+@contextmanager
+def scraper_storage(state, *, enabled):
+    storage = SharePayloads(state.mount, state.source) if enabled and state.trusted else None
+    with ExitStack() as stack:
+        if storage is not None and os.geteuid() == 0:
+            try:
+                stack.enter_context(storage.writer())
+            except OSError as error:
+                print(f'Scraper payload writer unavailable: {error}', file=sys.stderr)
+        yield storage
+
+
+def run(args, parser, state, admin_hash, *, launch_pilot_factory=None, document_activity=None,
+        document_settings=Settings(), document_fetch=None):
     queue = DocumentQueue(state.queue_path, state=state if state.trusted else None)
     if not args.lan_address:
         queue.verify_state()
@@ -798,8 +889,12 @@ def run(args, parser, state, admin_hash, *, launch_pilot_factory=None):
         if not args.lan_address or os.geteuid() == 0:
             raise ValueError('Launch pilot requires an unprivileged LAN process')
         launch_options['launch_pilot'] = launch_pilot_factory(catalog.targets)
-    with Server(args.port, catalog, launcher, token, store, shared, documents,
-                admin=admin, cheats=cheats, lan=args.lan_address, **launch_options) as server:
+    installed_scrapers = args.installed_cache_only and args.lan_address and document_activity is None
+    with scraper_storage(state, enabled=installed_scrapers) as storage, Server(
+            args.port, catalog, launcher, token, store, shared, documents,
+            admin=admin, cheats=cheats, lan=args.lan_address,
+            document_activity=document_activity if args.installed_cache_only else None,
+            **launch_options) as server:
         if args.native_refresh:
             def refresh():
                 pins = refresh_descriptor(args.native_refresh)
@@ -814,6 +909,15 @@ def run(args, parser, state, admin_hash, *, launch_pilot_factory=None):
 
             server.refresh_native = refresh
             previous_hup = signal.signal(signal.SIGHUP, server.request_native_refresh)
+        discovery = None
+        if storage is not None and os.geteuid() != 0:
+            discovery = Scrapers(Path('/overlay/arcade-scrapers'), lambda: server.native_view,
+                                 key, lambda: scraper_activity(server.authority), use_registry=True,
+                                 storage=storage)
+            server.scrapers = discovery
+        elif document_settings.enabled and getattr(server, 'document_maintenance', None) is not None:
+            discovery = InstalledDiscovery(server.document_maintenance, queue, lambda: server.native_view,
+                                           document_settings, fetch=document_fetch)
         previous_int = signal.getsignal(signal.SIGINT)
         try:
             # Background launchers can pass down SIG_IGN for SIGINT.
@@ -824,10 +928,15 @@ def run(args, parser, state, admin_hash, *, launch_pilot_factory=None):
             if args.native_refresh and args.native_refresh.exists():
                 server.request_native_refresh()
                 server.service_actions()
+            if discovery is not None:
+                discovery.thread.start()
             server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
+            if discovery is not None and discovery.thread.ident is not None:
+                discovery.stop.set()
+                discovery.thread.join()
             signal.signal(signal.SIGINT, previous_int)
             if args.native_refresh:
                 signal.signal(signal.SIGHUP, previous_hup)

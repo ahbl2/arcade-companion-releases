@@ -14,8 +14,8 @@
   },
   "files": {
     "deployment/APPLICATION_RELEASE_NOTES.txt": {
-      "sha256": "b7f6fe47adc5fd623c968da0501d73935e838de11ef55d447938e55528b3835c",
-      "size": 605
+      "sha256": "48759442b3ca1f67cdb8c2af094585fcf69217dc1403b42b9a159b7fc45a1082",
+      "size": 656
     },
     "deployment/PI_STATE_ACCEPTANCE.md": {
       "sha256": "9c69f35689da9b44936a10ecb2b35596c6d5c0e2fb38dc6b9dfbd91b31619159",
@@ -26,8 +26,8 @@
       "size": 2239
     },
     "deployment/runtime-resources-v1.json": {
-      "sha256": "09c7a2c9a344f5deeb2769188bcb53db9e3bdb148e24958ae4de1548a6105212",
-      "size": 32640
+      "sha256": "533b479ac4f8cb105c33364fbd7e1e211ddb0947ee25bce85e3f205129c7c25f",
+      "size": 34674
     },
     "docs/MIGRATION_BASELINE.md": {
       "sha256": "1c15817e14f817753be3f3d54774fee63886050f3c684228f345ea48d1488f65",
@@ -170,20 +170,20 @@
       "size": 4165
     },
     "web/app.py": {
-      "sha256": "6da523ce92666c5cf561a4482bb31e7bd9c9257ba5a9d228eb036d5e37a5e940",
-      "size": 45376
+      "sha256": "abd284e200f886e14551ce243a3abd182c90e1265d3dff9df5bc83b80ac37347",
+      "size": 51705
     },
     "web/archive_discovery.py": {
-      "sha256": "c155f2a4b61f6c741f9cdfe22d90a52bbbd592e8c77e923fa20e318fd471a226",
-      "size": 6210
+      "sha256": "29307714eee01c740935e85bbed5124f499c704858f9292b40779e482c3b987e",
+      "size": 6260
     },
     "web/archive_provider.py": {
-      "sha256": "1b8ca6d7d309b24f89ec213dfa986bd7b6172f40aa65d52c4a3d57cec95b7dd9",
-      "size": 6883
+      "sha256": "fcdde727880b1c00e0e58bb0400a9d96dd4aa0dd12156569255b000d6b7d0247",
+      "size": 10098
     },
     "web/cabinet_contract.py": {
-      "sha256": "a3a983c391dbf03b0583fccf4f96c10882a60823e95ae98dce484f19467cca19",
-      "size": 7381
+      "sha256": "e49af213aa1d65f98ea1890dbaf1ca00243b52672c0b2309f88d75e21197ccc3",
+      "size": 10242
     },
     "web/catalog.py": {
       "sha256": "bd3c891e45b74c01ac302d73c9472dc22b7dcca03a0f05e8d4adba616cde2890",
@@ -194,20 +194,20 @@
       "size": 6698
     },
     "web/collect_native_evidence.py": {
-      "sha256": "b3237e3b80fceeddcbe3e47a4c09baae2c0d0481ff155423129fc1c82ccc9820",
-      "size": 8189
+      "sha256": "537e6967a87867ccf0b66f90b1dda35efe26f39d7097ace18ef2761958d4c509",
+      "size": 8618
     },
     "web/config/document-providers-v1.json": {
       "sha256": "30d264849819e069ab29746422bb0e344d6c4f76e4eb6cd97b8cb7fd7203c6ef",
       "size": 3216
     },
     "web/document_manager.py": {
-      "sha256": "ffa1e5422091b7918f1cb05c861eb54213d35f9df838d8e2eea5ed6464ac35c3",
-      "size": 31194
+      "sha256": "91963a0fbde99a88e7bfcec919a44ea61b0db803ea4c9f56570600df0ba96533",
+      "size": 33326
     },
     "web/document_providers.py": {
-      "sha256": "8f5fd8f0041a6259ed110915ab6826225954bf3d30bd7541cbd6c2137f939a47",
-      "size": 21752
+      "sha256": "c52173310c9385d53fb7f05386a8bbb46bb4597bda7ea30d3ae10346086b6261",
+      "size": 22003
     },
     "web/enrichment.py": {
       "sha256": "e96cfb73ce6cdef4c27a592fa7098aceb5cf224f2f4ab2dced47b957a69ee6a9",
@@ -258,8 +258,8 @@
       "size": 11122
     },
     "web/native_inventory.py": {
-      "sha256": "8c59710a212d0f90af861a14b315aa6a9a047b256cf5052140c64ebeca42d93f",
-      "size": 8541
+      "sha256": "f1deae425c4165ae9b05997a09a36eed398a9a2a8b6897fa66c3bb8d88d78081",
+      "size": 15583
     },
     "web/native_launch.py": {
       "sha256": "6a9229fc503b593cd2802bf89e25ec49d062d2153996363b6d72464a1ac7aa05",
@@ -298,8 +298,8 @@
       "size": 13831
     },
     "web/static/app.js": {
-      "sha256": "a9bb7e393b2a83ccb8996155dc40c9ade3a4fdb39e0229c730e40f1adbd5c0fb",
-      "size": 48051
+      "sha256": "f97340b8395a463403eeab5387793cd6ed26e541468dae44caaae9375ee7a9f1",
+      "size": 48320
     },
     "web/static/index.html": {
       "sha256": "3ef0b1ce9cdad261dcd5223a31a8d3f0b2a12bab18aac3cf098f0c58243c2c6b",
@@ -310,8 +310,8 @@
       "size": 21160
     },
     "web/supplemental_maintenance.py": {
-      "sha256": "ccf964e4f555393fe1a832b9a65063ed804653724d664a846722bc655d9b5339",
-      "size": 17121
+      "sha256": "821debdb3864ef04e6eb18a6becf311512689680c2205bdb285f019cf16128d9",
+      "size": 77738
     }
   },
   "license_notices": [
@@ -324,6 +324,6 @@
   "project_license_assertion": null,
   "schema": "arcade-unified-source-bundle-v1",
   "service_paths_configured": false,
-  "source_revision": "ad97085ebf493d67198c5291af84219f17acce0a",
+  "source_revision": "bd3719e4ee91f568abd0bf987324723e6536501e",
   "working_tree_state": "clean"
 }

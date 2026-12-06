@@ -745,11 +745,17 @@ function extraDetail(game, active) {
   } else if (active === 'cheats' && game.cheats) {
     const cheat = game.cheats;
     section.append(el('h2', 'Cheats'),
-      el('p', cheat.format ? 'Reviewed native instructions for the matched game edition.'
+      el('p', cheat.supplemental ? 'Reviewed supplemental cheats for the matched game edition.'
+        : cheat.format ? 'Reviewed native instructions for the matched game edition.'
         : 'Offline fixture instructions for the matched game edition.', 'muted'),
       el('p', [cheat.system, cheat.emulator + ' ' + cheat.emulatorVersion,
         cheat.core + ' ' + cheat.coreVersion, cheat.region, cheat.revision].join(' · '), 'evidence'),
       el('p', 'Cheats can affect saves, save states, achievements, and high scores. Keep a separate backup before use.'));
+    if (cheat.supplemental && /^\/cheat\/[0-9a-f]{32}$/.test(cheat.url)) {
+      const download = el('a', 'Download reviewed cheat file', 'secondary');
+      download.href = cheat.url;
+      section.append(download);
+    }
     if (cheat.menu) section.append(el('p', cheat.menu, 'evidence'));
     const steps = el('ol');
     for (const step of cheat.instructions) steps.append(el('li', step));
@@ -943,9 +949,9 @@ async function updatesPage(signal) {
 
 const sourceSettings = [
   ['/settings/manual-sources', 'Manual Sources', 'manual',
-    'Recalbox owns native manual scraping. Companion supplemental manual scraping is unavailable in this release.'],
+    'Recalbox owns native manual scraping. Manage supplemental searches in Manual Sources.'],
   ['/settings/cheat-sources', 'Cheat Sources', 'cheat',
-    'Recalbox and RetroArch own native cheats. Companion supplemental cheat scraping is unavailable in this release.'],
+    'Recalbox and RetroArch own native cheats. Manage supplemental searches in Cheat Sources.'],
 ];
 
 function sourceSettingsPage([, title, , description]) {

@@ -49,7 +49,7 @@ def gamelist(root):
     return stable_file(root, 'gamelist.xml', MAX_GAMELIST_BYTES)
 
 
-def stable_file(root, name, limit, *, allow_empty=False):
+def stable_file(root, name, limit, *, allow_empty=False, check=None):
     fd = directory(root)
     try:
         root_stamp = file_stamp(os.fstat(fd))
@@ -59,7 +59,18 @@ def stable_file(root, name, limit, *, allow_empty=False):
             if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
                     or not (0 if allow_empty else 1) <= before.st_size <= limit):
                 raise ValueError('Unsupported gamelist file or size')
-            raw = stream.read(limit + 1)
+            if check is None:
+                raw = stream.read(limit + 1)
+            else:
+                chunks = bytearray()
+                while len(chunks) < before.st_size:
+                    check()
+                    chunk = stream.read(min(65_536, before.st_size - len(chunks)))
+                    if not chunk:
+                        break
+                    chunks.extend(chunk)
+                check()
+                raw = bytes(chunks)
             stamp = file_stamp(before)
             if len(raw) != before.st_size or stamp != file_stamp(os.fstat(stream.fileno())):
                 raise ValueError('Gamelist changed during read')

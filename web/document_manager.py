@@ -126,9 +126,9 @@ class DocumentQueue:
             raise ValueError('Trusted-share SQLite initialization evidence is invalid; restore the saved state')
 
     @contextmanager
-    def trusted_connection(self, *, create):
+    def trusted_connection(self, *, create, nonblocking=False):
         state = self.state
-        with state.lock(QUEUE + '.db-lock'):
+        with state.lock(QUEUE + '.db-lock', nonblocking=nonblocking):
             state.check_queue()
             exists = state.exists(QUEUE)
             established = state.exists(QUEUE_MARKER)
@@ -158,7 +158,7 @@ class DocumentQueue:
                     os.fsync(state.fd)
                 state.check_database(pinned)
                 uri = self.path.as_uri() + '?mode=rw'
-                with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+                with closing(sqlite3.connect(uri, uri=True, timeout=0 if nonblocking else 5)) as db:
                     resolved = db.execute('PRAGMA database_list').fetchone()[2]
                     state.check_database(pinned, resolved)
                     db.execute('PRAGMA trusted_schema=OFF')
@@ -198,19 +198,19 @@ class DocumentQueue:
                     raise ValueError('Trusted-share SQLite integrity check failed; restore the saved state')
 
     @contextmanager
-    def connection(self):
+    def connection(self, *, nonblocking=False):
         if self.trusted:
-            with self.trusted_connection(create=True) as db:
+            with self.trusted_connection(create=True, nonblocking=nonblocking) as db:
                 yield db
             return
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         os.close(fd)
-        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+        with closing(sqlite3.connect(self.path, timeout=0 if nonblocking else 5)) as db, db:
             yield db
 
     @contextmanager
-    def database(self):
-        with self.connection() as db:
+    def database(self, *, nonblocking=False):
+        with self.connection(nonblocking=nonblocking) as db:
             db.row_factory = sqlite3.Row
             db.execute('BEGIN IMMEDIATE')
             if not self.trusted:
@@ -256,6 +256,28 @@ class DocumentQueue:
                                    VALUES (?, ?, ?, ?, ?)''',
                                (game_id, fingerprint, raw, status, json.dumps(result)))
             db.executemany('DELETE FROM jobs WHERE id = ?', ((game_id,) for game_id in old))
+
+    def reconcile_installed_manual(self, catalog, game_id, target, result, check):
+        """Record a live inventory outcome without deriving coverage from the catalog cache."""
+        game = catalog.games[game_id]
+        evidence = {key: game.get(key) for key in ('title', 'system', 'year', 'publisher')}
+        status = 'queued' if result == 'missing' else 'review'
+        evidence.update(nativeIdentity=target, installed=True,
+                        nativeManual={'status': 'no-reference' if result == 'missing' else result})
+        raw = json.dumps(evidence, sort_keys=True)
+        fingerprint = hashlib.sha256(raw.encode()).hexdigest()
+        with self.exclusive(), self.database(nonblocking=True) as db:
+            check()
+            db.execute("""INSERT INTO jobs (id, fingerprint, evidence, status, result)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,
+                    evidence=excluded.evidence, status=excluded.status, result=excluded.result,
+                    attempts=0
+                WHERE jobs.fingerprint != excluded.fingerprint""",
+                       (game_id, fingerprint, raw, status,
+                        json.dumps({} if result == 'missing' else {'reason': result})))
+            check()
+        return fingerprint
 
     def status(self):
         query = 'SELECT id, fingerprint, status, attempts, ready_at, result FROM jobs ORDER BY id'
@@ -323,7 +345,7 @@ class DocumentQueue:
                           json.loads(row['evidence'])['system'])
 
     def run_archive_discovery(self, game_id, observe, native_gap, *, now=time.time,
-                              idle_seconds=300, fetch=None):
+                              idle_seconds=300, fetch=None, admission=None):
         """Process one exact queued game with independent activity and inventory inputs.
 
         native_gap must revalidate a fresh complete manual inventory against the
@@ -336,6 +358,8 @@ class DocumentQueue:
         fetch = fetch or fetch_metadata
 
         def check():
+            if admission is not None:
+                admission()
             observed = observe()
             reason = maintenance_reason(observed, now=now(), idle_seconds=idle_seconds,
                                         expected_generation=generation)
@@ -348,7 +372,7 @@ class DocumentQueue:
                 generation = check()
             except Paused as error:
                 return str(error)
-            with self.database() as db:
+            with self.database(nonblocking=admission is not None) as db:
                 self.providers.initialize(db)
                 row = db.execute('SELECT * FROM jobs WHERE id = ?', (game_id,)).fetchone()
                 if row is None or row['status'] not in ('queued', 'archive-retry', 'archive-running'):
@@ -360,6 +384,7 @@ class DocumentQueue:
                 if (evidence.get('nativeManual', {}).get('status') != 'no-reference'
                         or native_gap(game_id, target, row['fingerprint']) is not True):
                     return 'native-coverage-unavailable'
+                check()
                 system = evidence['system']
                 provider = next((item for item in self.providers.records(db)
                                  if item['enabled'] and item['adapter'] == 'archive-api'
@@ -378,6 +403,7 @@ class DocumentQueue:
                 db.execute("""UPDATE jobs SET status = 'archive-running', attempts = ?, ready_at = ?,
                     provider_id = ? WHERE id = ?""", (attempts, ready, provider['id'], game_id))
             try:
+                check()
                 raw = fetch(provider, evidence['title'], system, check)
                 report = parse_response(raw, provider_id=provider['id'], game_id=game_id)
                 if native_gap(game_id, target, row['fingerprint']) is not True:
@@ -393,7 +419,13 @@ class DocumentQueue:
                 status = 'archive-failed' if attempts >= MAX_ATTEMPTS else 'archive-retry'
                 result = {'reason': 'Archive metadata request failed'}
                 ready = max(ready, now() + 60 * 2 ** (attempts - 1))
-            with self.database() as db:
+            with self.database(nonblocking=admission is not None) as db:
+                if status in ('archive-review', 'archive-no-results'):
+                    try:
+                        check()
+                    except Paused as error:
+                        attempts -= 1
+                        status, result = 'archive-retry', {'reason': str(error)}
                 db.execute("""UPDATE jobs SET status = ?, result = ?, ready_at = ?, attempts = ?
                     WHERE id = ? AND fingerprint = ?""",
                            (status, json.dumps(result), ready, attempts, game_id, row['fingerprint']))
@@ -421,7 +453,10 @@ class DocumentQueue:
                 for row in db.execute("""SELECT * FROM jobs
                     WHERE status IN ('queued', 'retry', 'paused', 'provider-unavailable')
                     AND ready_at <= ? ORDER BY ready_at, id""", (now(),)):
-                    system = json.loads(row['evidence'])['system']
+                    evidence = json.loads(row['evidence'])
+                    if evidence.get('installed') is True:
+                        continue
+                    system = evidence['system']
                     eligible = [record for record in providers
                                 if not record['systems'] or system in record['systems']]
                     if row['provider_id'] and row['status'] in ('retry', 'paused', 'provider-unavailable'):

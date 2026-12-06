@@ -1,15 +1,42 @@
-"""Single-flight, durable fixture orchestration. HTTP has status/settings only."""
+"""Single-flight scheduling for supplemental manuals and cheat guidance."""
+import fcntl
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
+import select
+import shutil
+import socket
+import sqlite3
+import stat
 import time
+from collections import defaultdict
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from threading import Event, Lock, Thread
+from types import SimpleNamespace
+from urllib.error import HTTPError
+from urllib.parse import quote, unquote, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from archive_discovery import MAX_RESULTS, build_request, decode_metadata, parse_response
+from archive_provider import MANUAL_POLICY, licensed_manual, manual_edition
+from catalog import opaque_id
+from cheats import field, identity as cheat_identity, parse_cht
+from collect_native_evidence import directory
+from imported_cheats import parse_member
+from enrichment import ROM_ROOTS, identity, parts
 from maintenance_admission import maintenance_reason
-from native_documents import native_generation
-from native_inventory import FixtureInventory
-from shared_media import signature
+from manuals import BUDGET, Manual
+from native_documents import has_headroom, native_generation
+from document_manager import Paused
+from native_inventory import (FixtureInventory, InstalledGamelist, Inventory, document_witness_current,
+                              installed_document_inventory)
+from provider_replay import pinned_bytes, safe_parts, sibling
+from shared_media import file_stamp, signature
+from persistent_state import mount_id, open_directory, verify_mount
 
 UNIT_SECONDS = 2
 MAX_PROVIDER_BINDINGS = 16
@@ -54,6 +81,149 @@ class Settings:
         if self.window_start < self.window_end:
             return self.window_start <= current < self.window_end
         return current >= self.window_start or current < self.window_end
+
+
+class InstalledDocumentMaintenance:
+    """Single-flight live inventory, with optional installed queue and metadata discovery."""
+
+    def __init__(self, observe, contended, *, now=time.time, monotonic=time.monotonic):
+        self.observe = observe
+        self.contended = contended
+        self.now = now
+        self.monotonic = monotonic
+        self.lock = Lock()
+        self.gamelist = InstalledGamelist()
+
+    def step(self, catalog, game_id, target, kind, settings, *, record=None, current_view=lambda: True):
+        settings = Settings.parse(asdict(settings))
+        if not settings.enabled:
+            return Inventory('disabled')
+        if not self.lock.acquire(blocking=False):
+            return Inventory('worker-busy')
+        try:
+            started = self.monotonic()
+            generation = None
+
+            def check():
+                if not current_view():
+                    raise Pause('catalog-generation-changed')
+                observed = self.observe()
+                current = self.now()
+                reason = maintenance_reason(observed, now=current, idle_seconds=settings.idle_seconds,
+                                            in_window=settings.in_window(current),
+                                            expected_generation=generation,
+                                            contended=self.contended())
+                if reason:
+                    raise Pause(reason)
+                if self.monotonic() - started >= UNIT_SECONDS:
+                    raise Pause('unit-deadline')
+                return observed.generation
+
+            generation = check()
+            result = installed_document_inventory(catalog, game_id, target, kind, check, self.gamelist)
+            check()
+            if record is not None:
+                record(result, check)
+            return result
+        except Pause as error:
+            return Inventory(str(error))
+        except BlockingIOError:
+            return Inventory('worker-busy')
+        except (OSError, ValueError, sqlite3.Error):
+            return Inventory('stale-or-unknown')
+        finally:
+            self.lock.release()
+
+
+class InstalledDiscovery:
+    """One catalog target per tick. A binding supplies accepted activity and policy."""
+
+    def __init__(self, worker, queue, view, settings, *, fetch=None):
+        self.worker = worker
+        self.queue = queue
+        self.view = view
+        self.settings = Settings.parse(asdict(settings))
+        self.fetch = fetch
+        self.stop = Event()
+        self.thread = Thread(target=self.run, name='installed-document-discovery', daemon=True)
+        self.catalog = None
+        self.targets = iter(())
+        self.ordered_targets = ()
+        self.resume_at = 0
+        self.pending = None
+
+    def run(self):
+        while not self.stop.is_set():
+            self.tick()
+            if self.stop.wait(1):
+                break
+
+    def tick(self):
+        settings = self.settings
+        if not settings.enabled or self.stop.is_set():
+            return 'disabled'
+        try:
+            observed = self.worker.observe()
+            now = self.worker.now()
+            reason = maintenance_reason(observed, now=now, idle_seconds=settings.idle_seconds,
+                                        in_window=settings.in_window(now), contended=self.worker.contended())
+        except (OSError, ValueError):
+            return 'stale-or-unknown'
+        if reason is not None:
+            return reason
+        view = self.view()
+        catalog = view[0]
+        if catalog is not self.catalog:
+            self.catalog = catalog
+            # Visit each system together so only one parsed gamelist is needed.
+            self.ordered_targets = sorted(catalog.targets.items(), key=lambda item: item[1])
+            self.targets = iter(self.ordered_targets)
+            self.resume_at = 0
+            self.pending = None
+        if self.worker.monotonic() < self.resume_at:
+            return 'cycle-cooldown'
+        if self.pending is None:
+            self.pending = next(self.targets, None)
+            if self.pending is None:
+                self.targets = iter(self.ordered_targets)
+                self.resume_at = self.worker.monotonic() + 60
+                return 'cycle-complete'
+        game_id, target = self.pending
+        fingerprint = None
+
+        def current():
+            return not self.stop.is_set() and self.view() is view
+
+        def record(result, check):
+            nonlocal fingerprint
+            if result.state in ('missing', 'native-reference', 'incomplete'):
+                fingerprint = self.queue.reconcile_installed_manual(catalog, game_id, target, result.state, check)
+
+        result = self.worker.step(catalog, game_id, target, 'nativeManual', settings,
+                                  record=record, current_view=current)
+        if result.state in ('missing', 'native-reference', 'incomplete', 'unknown', 'unit-deadline'):
+            self.pending = None
+        if result.state != 'missing' or self.fetch is None:
+            return 'queued' if result.state == 'missing' else result.state
+
+        def admission():
+            now = self.worker.now()
+            if not current() or self.worker.contended() is not False or not settings.in_window(now):
+                raise Paused('installed-admission-changed')
+
+        def native_gap(key, identity, pin):
+            return (key == game_id and tuple(identity) == target and pin == fingerprint
+                    and self.worker.step(catalog, key, target, 'nativeManual', settings,
+                                         current_view=current).state == 'missing')
+
+        try:
+            return self.queue.run_archive_discovery(game_id, self.worker.observe, native_gap,
+                                                    now=self.worker.now, idle_seconds=settings.idle_seconds,
+                                                    fetch=self.fetch, admission=admission)
+        except Paused as error:
+            return str(error)
+        except (OSError, ValueError, sqlite3.Error):
+            return 'discovery-unavailable'
 
 
 @dataclass(frozen=True)
@@ -330,3 +500,1136 @@ class Maintenance:
             return str(error)
         except BlockingIOError:
             return 'worker-busy'
+
+
+KINDS = ('manual', 'cheat')
+MAX_PAYLOAD = 32 * 1024 * 1024
+LIMITS = {'manual': MAX_PAYLOAD, 'cheat': 64 * 1024}
+CHUNK = 65536
+RESERVE = 128 * 1024 * 1024
+STAGE = '.partial'
+INDEX_LIMIT = 4 * 1024 * 1024
+PIN = re.compile(r'[a-f0-9]{64}')
+CYCLE_SECONDS = 900
+REQUEST_INTERVAL = 5
+
+
+class ArchivePdfRedirect(HTTPRedirectHandler):
+    max_redirections = 2
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if (approved_url('manual', req.full_url) and approved_url('manual', newurl)
+                and unquote(urlsplit(req.full_url).path).split('/')[-2:]
+                == unquote(urlsplit(newurl).path).split('/')[-2:]):
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return None
+
+
+def approved_url(kind, value):
+    if not field(value, 2048):
+        return False
+    parsed = urlsplit(value)
+    decoded = unquote(parsed.path)
+    if (parsed.scheme != 'https' or parsed.query or parsed.fragment or '\\' in decoded
+            or any(ord(char) < 32 for char in decoded)
+            or re.search(r'(?i)%2f|%5c|%25', parsed.path)
+            or any(part in ('.', '..') for part in decoded.split('/'))):
+        return False
+    if kind == 'manual':
+        return (parsed.netloc == 'archive.org' or re.fullmatch(
+            r'ia[0-9]+\.(?:(?:us|eu)\.)?archive\.org', parsed.netloc)) and bool(re.fullmatch(
+                r'/(?:download|[0-9]+/items)/[A-Za-z0-9_.-]+/[A-Za-z0-9_%().,+!\[\]-]+\.pdf',
+                parsed.path))
+    return parsed.netloc == 'raw.githubusercontent.com' and bool(re.fullmatch(
+        r'/libretro/libretro-database/[0-9a-f]{40}/cht/(?:[A-Za-z0-9_%(). +,\[\]!-]+/)+[A-Za-z0-9_%(). +,\[\]!-]+\.cht',
+        parsed.path))
+
+
+def provider_id(kind, item):
+    return item.get('provider', 'internet-archive' if kind == 'manual' else 'libretro-database')
+
+
+def selected_items(kind, row, providers):
+    if providers is None:
+        return [(item, REQUEST_INTERVAL) for item in row['items']]
+    destination, adapters = {
+        'manual': ('https://archive.org/details/arcademanuals', ('archive-api',)),
+        'cheat': ('https://github.com/libretro/libretro-database',
+                  ('cheat-reference', 'libretro-snapshot')),
+    }[kind]
+    return [(item, max(REQUEST_INTERVAL, 60 / (provider['rate_limit'] or 12)))
+            for provider in providers
+            if provider['url'] == destination and provider['adapter'] in adapters
+            and (not provider['systems'] or row['system'] in provider['systems'])
+            for item in row['items']
+            if provider_id(kind, item) == provider['id'] and (not provider['language']
+                                                               or item.get('language') == provider['language'])]
+
+
+def open_item(url):
+    return build_opener(ProxyHandler({}), ArchivePdfRedirect()).open(
+        Request(url, headers={'User-Agent': 'Arcade-Companion/1', 'Accept-Encoding': 'identity'}),
+        timeout=0.75)
+
+
+def read_json(path, limit):
+    with path.open('rb') as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError('Scraper configuration exceeds its size limit')
+    return json.loads(raw)
+
+
+def digest_field(value):
+    return isinstance(value, str) and PIN.fullmatch(value)
+
+
+LIBRETRO_URL = 'https://github.com/libretro/libretro-database'
+LIBRETRO_LICENSES = {
+    'https://creativecommons.org/licenses/by/4.0/',
+    'https://creativecommons.org/licenses/by-sa/4.0/',
+    'https://creativecommons.org/publicdomain/zero/1.0/',
+}
+RETROKIT_URL = 'https://archive.org/details/retrokit-manuals'
+RETROKIT_SYSTEMS = {system: system for system in (
+    'nes', 'snes', 'n64', 'gb', 'gbc', 'gba', 'nds', 'psx', 'psp', 'megadrive',
+    'mastersystem', 'gamegear', 'segacd', 'saturn', 'dreamcast', 'pcengine',
+    'atari2600', 'atari5200', 'atari7800', 'atarilynx', 'atarijaguar',
+)}
+RETROKIT_SYSTEMS.update(fbneo='arcade', mame='arcade')
+RETROKIT_LANGUAGE = re.compile(r'[a-z]{2,3}(?:-[a-z]{2})?')
+
+
+def parse_sources(raw, pin):
+    if len(raw) > INDEX_LIMIT or hashlib.sha256(raw).hexdigest() != pin:
+        raise ValueError('RetroKit sources checksum or size differs')
+    by_name = defaultdict(set)
+    for line in raw.decode('utf-8').splitlines():
+        columns = line.split('\t')
+        if len(columns) != 3 or not columns[0]:
+            raise ValueError('Expected headerless ManualKit name, languages and URL columns')
+        name, languages, source = columns
+        languages = tuple(languages.split(','))
+        # jq TSV escapes control characters. Skip such rows instead of silently rewriting names.
+        if ('/' in name or any('\\' in field for field in (name, source))
+                or not all(map(RETROKIT_LANGUAGE.fullmatch, languages))):
+            continue
+        url = urlsplit(source)
+        if url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password:
+            continue
+        by_name[name].add((languages, source))
+    return by_name
+
+
+def approved_item(kind, item):
+    return (approved_url(kind, item.get('url')) and digest_field(item.get('sha256'))
+            and type(item.get('bytes')) is int and 0 < item['bytes'] <= LIMITS[kind]
+            and all(field(item.get(key), 500) for key in ('source', 'rights', 'accessEvidence',
+                                                         'rightsEvidence', 'validationEvidence'))
+            and item.get('storageAuthorized') is True and item.get('displayAuthorized') is True)
+
+
+def libretro_members(value):
+    index = {}
+    if not isinstance(value, list) or len(value) > 5600:
+        raise ValueError('Invalid Libretro member index')
+    for member in value:
+        path = member['member']
+        parts = safe_parts(path)
+        commit = member['commit']
+        if (len(parts) != 3 or parts[0] != 'cht' or not parts[2].endswith('.cht')
+                or not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}', commit)
+                or not field(member.get('edition'), 240) or not field(member.get('system'), 40)):
+            raise ValueError('Invalid Libretro member metadata')
+        url = ('https://raw.githubusercontent.com/libretro/libretro-database/' + commit + '/'
+               + quote(path, safe='/'))
+        item = {**member, 'url': url, 'adapter': 'libretro-snapshot'}
+        matches = index.setdefault((member['system'], member['edition']), [])
+        if len(matches) >= 32:
+            raise ValueError('Too many alternatives for one Libretro edition')
+        matches.append(item)
+    return index
+
+
+def select_libretro(row, matches, providers):
+    if row is None:
+        return None, 'Libretro candidate · runtime or native inventory unresolved'
+    active = cheat_identity({**row['runtime'], 'system': row['system'], 'romSha256': row['romSha256']})
+    for provider in providers:
+        exact = [member for member in matches
+                 if provider['id'] == provider_id('cheat', member)
+                 and (not provider['language'] or provider['language'] == member.get('language'))
+                 and isinstance(member.get('compatibility'), dict)
+                 and cheat_identity(member['compatibility']) == active]
+        if len(exact) > 1:
+            return None, 'Libretro candidates · ambiguous exact match'
+        if not exact:
+            continue
+        item = exact[0]
+        if (not approved_item('cheat', item) or item['rights'] not in LIBRETRO_LICENSES
+                or not field(item.get('attribution'), 240)):
+            return None, 'Libretro candidate · item rights or integrity unresolved'
+        interval = max(REQUEST_INTERVAL, 60 / (provider['rate_limit'] or 12))
+        return {**row, 'items': [(item, interval)]}, None
+    return None, 'Libretro candidate · exact compatibility or source scope unresolved'
+
+
+def source_index(kind, path, metadata=None):
+    try:
+        value = read_json(path, INDEX_LIMIT)
+    except FileNotFoundError:
+        return {}
+    schema = value.get('schema') if isinstance(value, dict) else None
+    if (schema not in (1, 2) or schema == 2 and (kind != 'cheat' or metadata is None)
+            or not isinstance(value.get('targets'), list)):
+        raise ValueError('Invalid approved source index')
+    if schema == 2:
+        metadata.update(libretro_members(value.get('members')))
+    if len(value['targets']) > 5600:
+        raise ValueError('Invalid approved source index')
+    index = {}
+    for row in value['targets']:
+        target = row['system'], row['path']
+        if (not identity(*target) or not any(target[1].startswith(root + target[0] + '/') for root in ROM_ROOTS)
+                or target in index or not digest_field(row['romSha256'])
+                or not field(row.get('edition'), 240) or not field(row.get('editionEvidence'), 500)
+                or schema == 1 and (not isinstance(row.get('items'), list) or not 1 <= len(row['items']) <= 8)):
+            raise ValueError('Invalid edition approval')
+        for item in row['items'] if schema == 1 else ():
+            if not approved_item(kind, item):
+                raise ValueError('Invalid item approval')
+        if schema == 2:
+            row = {**row, 'items': []}
+        if kind == 'cheat':
+            runtime = row['runtime']
+            if (cheat_identity({**runtime, 'system': target[0], 'romSha256': row['romSha256']}) is None
+                    or runtime['emulator'] != 'RetroArch' or not field(runtime.get('evidence'), 500)
+                    or not isinstance(runtime.get('files'), dict) or not 2 <= len(runtime['files']) <= 16
+                    or not all(parts(name, absolute=True) and digest_field(pin)
+                               for name, pin in runtime['files'].items())
+                    or not isinstance(row.get('nativeScopes'), dict) or not 1 <= len(row['nativeScopes']) <= 8):
+                raise ValueError('Invalid runtime approval')
+            for name, scope in row['nativeScopes'].items():
+                if (not parts(name, absolute=True) or set(scope) != {'unrelated', 'matching'}
+                        or any(not isinstance(entries, list) or len(entries) > 10000
+                               or any(not parts(entry) or '/' in entry for entry in entries)
+                               for entries in scope.values())
+                        or set(scope['matching']) & set(scope['unrelated'])):
+                    raise ValueError('Invalid native cheat scope approval')
+        index[target] = row
+    return index
+
+
+@contextmanager
+def regular_file(path):
+    parent = directory(path.parent)
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError('Expected a regular file')
+            yield stream, file_stamp(info)
+    finally:
+        os.close(parent)
+
+
+class SharePayloads:
+    def __init__(self, mount, source):
+        self.mount = Path(mount)
+        self.source = source
+        self.path = self.mount / 'arcade-unified-scraper-payloads'
+        self.channel = None
+
+    def check_mount(self):
+        fd = open_directory(self.mount)
+        try:
+            verify_mount(fd, self.mount, self.source)
+        finally:
+            os.close(fd)
+
+    def check(self, fd):
+        verify_mount(fd, self.mount, self.source)
+        info = os.fstat(fd)
+        if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o755:
+            raise ValueError('Scraper payload directory requires the root-mapped share')
+        return mount_id(fd), info.st_dev, info.st_ino
+
+    def verify(self):
+        fd = open_directory(self.path)
+        try:
+            return self.check(fd)
+        finally:
+            os.close(fd)
+
+    def verify_file(self, fd):
+        verify_mount(fd, self.mount, self.source)
+
+    @contextmanager
+    def writer(self):
+        """Start before the installed launcher drops all web privileges."""
+        client, owner = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        with client, owner:
+            pid = os.fork()
+            if pid == 0:
+                client.close()
+                try:
+                    self.serve(owner)
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    os._exit(0)
+            owner.close()
+            client.setblocking(False)
+            self.channel = client
+            try:
+                yield self
+            finally:
+                self.channel = None
+                client.close()
+                os.waitpid(pid, 0)
+
+    def request(self, packet):
+        if self.channel is None:
+            raise OSError('Scraper share writer unavailable')
+        try:
+            fd = self.channel.fileno()
+            if os.write(fd, packet) != len(packet):
+                raise OSError('Incomplete scraper storage request')
+            ready = select.poll()
+            ready.register(fd, select.POLLIN)
+            if not ready.poll(3000):
+                raise TimeoutError('Scraper share writer timed out')
+            reply = os.read(fd, 1)
+        except OSError:
+            # A late response must never be mistaken for a later operation.
+            self.channel.close()
+            self.channel = None
+            raise
+        if reply != b'+':
+            raise OSError('Scraper share storage unavailable or at capacity')
+
+    @contextmanager
+    def stage(self, size):
+        self.request(b'B' + size.to_bytes(4, 'big'))
+        yield self
+        self.request(b'S')
+
+    def write(self, chunk):
+        self.request(b'W' + chunk)
+
+    def publish(self, digest):
+        self.request(b'P' + bytes.fromhex(digest))
+
+    def abort(self):
+        if self.channel is not None:
+            try:
+                self.request(b'A')
+            except OSError:
+                pass
+
+    def serve(self, channel):
+        # Wait for actual acquisition before creating anything on the share.
+        packet = os.read(channel.fileno(), CHUNK + 2)
+        if not packet:
+            return
+        if len(packet) != 5 or packet[:1] != b'B' or not 0 < int.from_bytes(packet[1:], 'big') <= MAX_PAYLOAD:
+            raise ValueError('Expected a scraper storage reservation')
+        mount = open_directory(self.mount)
+        try:
+            verify_mount(mount, self.mount, self.source)
+            try:
+                os.mkdir(self.path.name, 0o755, dir_fd=mount)
+            except FileExistsError:
+                pass
+            fd = os.open(self.path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=mount)
+        finally:
+            os.close(mount)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            identity = self.check(fd)
+            if identity != self.verify():
+                raise ValueError('Scraper payload directory changed')
+            stage = OwnerStage(fd)
+            try:
+                while packet:
+                    try:
+                        if identity != self.verify():
+                            raise ValueError('Scraper payload directory changed')
+                        stage.dispatch(packet)
+                    except (OSError, ValueError):
+                        stage.abort()
+                        os.write(channel.fileno(), b'-')
+                    else:
+                        os.write(channel.fileno(), b'+')
+                    packet = os.read(channel.fileno(), CHUNK + 2)
+            finally:
+                stage.abort()
+        finally:
+            os.close(fd)
+
+
+class OwnerStage:
+    """Fixed-name operations on one verified directory descriptor."""
+    def __init__(self, fd):
+        self.fd = fd
+        self.stream = None
+        self.remaining = None
+        self.digest = None
+        self.abort()
+
+    def abort(self):
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
+        self.remaining = None
+        try:
+            os.unlink(STAGE, dir_fd=self.fd)
+        except FileNotFoundError:
+            pass
+
+    def budget(self, size, *, staged=False):
+        used = 0
+        with os.scandir(self.fd) as entries:
+            for entry in entries:
+                if entry.name.endswith('.content'):
+                    info = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ValueError('Invalid scraper payload')
+                    used += info.st_size
+        if used + size > BUDGET:
+            raise ValueError('Scraper share budget reached')
+        self.headroom(0 if staged else size)
+
+    def headroom(self, size):
+        disk = os.fstatvfs(self.fd)
+        if not has_headroom(disk.f_bavail * disk.f_frsize, disk.f_blocks * disk.f_frsize,
+                            size + RESERVE):
+            raise ValueError('Scraper share free-space floor reached')
+
+    def dispatch(self, packet):
+        op, data = packet[:1], packet[1:]
+        if op == b'B' and len(data) == 4 and self.remaining is None:
+            size = int.from_bytes(data, 'big')
+            if not 0 < size <= MAX_PAYLOAD:
+                raise ValueError('Invalid scraper payload size')
+            self.budget(size)
+            staged = os.open(STAGE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o644, dir_fd=self.fd)
+            self.stream = os.fdopen(staged, 'wb', buffering=0)
+            self.remaining = size
+            self.size = size
+            self.digest = hashlib.sha256()
+        elif op == b'W' and self.stream is not None and 0 < len(data) <= min(CHUNK, self.remaining):
+            self.headroom(self.remaining)
+            if self.stream.write(data) != len(data):
+                raise OSError('Incomplete scraper stage write')
+            self.digest.update(data)
+            self.remaining -= len(data)
+        elif op == b'S' and not data and self.stream is not None and self.remaining == 0:
+            os.fsync(self.stream.fileno())
+            self.stream.close()
+            self.stream = None
+        elif (op == b'P' and self.remaining == 0 and self.stream is None
+              and data == self.digest.digest()):
+            self.budget(self.size, staged=True)
+            os.replace(STAGE, data.hex() + '.content', src_dir_fd=self.fd, dst_dir_fd=self.fd)
+            self.remaining = None
+            os.fsync(self.fd)
+        elif op == b'A' and not data:
+            self.abort()
+        else:
+            raise ValueError('Invalid scraper storage operation')
+
+
+class Scrapers:
+    def __init__(self, root, view, key, activity, *, fetch=open_item, clock=time.monotonic,
+                 now=time.time, use_registry=False, quiet_seconds=1.0, storage=None):
+        self.root = root
+        self.use_registry = use_registry
+        self.quiet_seconds = quiet_seconds
+        self.data = root / 'files'
+        self.storage = storage
+        self.payload_dir = storage.path if storage is not None else self.data
+        self.view, self.key, self.activity = view, key, activity
+        self.fetch, self.clock, self.now = fetch, clock, now
+        self.stop = Event()
+        self.thread = Thread(target=self.run, name='installed-scrapers', daemon=True)
+        self.gamelist = InstalledGamelist()
+        self.cycles = {}
+        self.hashes = {}
+        self.next_request = 0
+        self.provider_backoff = {}
+        self.last_report = {}
+        self.turn = 0
+        self.witness = None
+        self.quiet_since = 0
+
+    @contextmanager
+    def database(self):
+        with closing(sqlite3.connect(self.data / 'scrapers.sqlite', timeout=0.2)) as db, db:
+            if self.storage is not None:
+                page_size = db.execute('PRAGMA page_size').fetchone()[0]
+                db.execute(f'PRAGMA max_page_count = {4 * 1024 * 1024 // page_size}')
+            db.execute("""CREATE TABLE IF NOT EXISTS results (
+                kind TEXT, game TEXT, target TEXT, state TEXT, approval TEXT, digest TEXT,
+                size INTEGER, public TEXT, stamp TEXT, retry INTEGER, ready REAL,
+                PRIMARY KEY (kind, game))""")
+            yield db
+
+    def control(self, kind):
+        try:
+            return read_json(self.root / (kind + '-control.json'), 4096)
+        except FileNotFoundError:
+            return {'automatic': True, 'request': ''}
+
+    def progress(self, kind, state, cycle=None):
+        report = {'state': state, 'checked': 0, 'total': 0, 'history': []}
+        if cycle is not None:
+            report.update(checked=cycle['position'], total=len(cycle['targets']), history=cycle['history'],
+                          outcomes=cycle['outcomes'], completedRequest=cycle['completed'])
+        encoded = json.dumps(report, ensure_ascii=False)
+        if self.last_report.get(kind) == encoded:
+            return
+        temporary = self.data / (kind + '-progress.tmp')
+        temporary.write_text(encoded)
+        temporary.replace(self.data / (kind + '-progress.json'))
+        self.last_report[kind] = encoded
+
+    def run(self):
+        # Lower priority for this Linux thread only. Web requests retain normal priority.
+        try:
+            os.nice(8)
+        except OSError:
+            pass
+        while not self.stop.is_set():
+            try:
+                self.tick()
+            except (OSError, ValueError, TypeError, AttributeError, KeyError, sqlite3.Error):
+                # A bad mount or unavailable Settings worker must leave the library running.
+                pass
+            self.stop.wait(0.25)
+
+    def guard(self):
+        if self.stop.is_set():
+            raise Pause('stopped')
+        witness = self.activity()
+        now = self.clock()
+        if witness is None or self.witness is None or witness != self.witness[0] or now - self.witness[1] > 2:
+            self.quiet_since = now
+        self.witness = (witness, now) if witness else None
+        if witness is None:
+            raise Pause('cabinet busy or activity unavailable')
+        if now - self.quiet_since < self.quiet_seconds:
+            raise Pause('waiting for quiet cabinet')
+        if self.storage is not None:
+            try:
+                self.storage.check_mount()
+            except (OSError, ValueError) as error:
+                raise Pause('scraper share unavailable') from error
+        return witness
+
+    def start_cycle(self, kind, control, previous):
+        try:
+            stamp = self.source_stamp(kind)
+            members = {}
+            approvals = source_index(kind, self.root / (kind + '-sources.json'), members)
+            providers = (read_json(self.root / (kind + '-providers.json'), 131072)
+                         if self.use_registry and stamp[1] is not None else ([] if self.use_registry else None))
+            if stamp != self.source_stamp(kind):
+                raise ValueError('Sources changed while reading')
+            has_approvals = bool(approvals)
+            index = {target: {**row, 'items': items}
+                     for target, row in approvals.items() if (items := selected_items(kind, row, providers))}
+        except (ValueError, OSError, TypeError, KeyError, AttributeError):
+            stamp = self.source_stamp(kind)
+            index = approvals = members = {}
+            providers = []
+            state = 'invalid approved source index'
+        else:
+            state = ('queued' if index else 'waiting for enabled approved sources' if has_approvals
+                     else 'waiting for enabled source')
+        catalog = self.view()[0]
+        history = previous['history'] if previous else []
+        completed = previous['completed'] if previous else ''
+        if previous is None:
+            try:
+                saved = read_json(self.data / (kind + '-progress.json'), 8192)
+                history = saved.get('history', [])[-8:]
+                completed = saved.get('completedRequest', '')
+            except (OSError, ValueError, AttributeError):
+                pass
+        # Include objects introduced by the live gamelist before the saved catalog is refreshed.
+        existing = {target: game for game, target in catalog.targets.items()}
+        discovery = {}
+        if kind == 'manual':
+            for game, target in catalog.targets.items():
+                if target in index:
+                    continue
+                detail = getattr(catalog, 'games', {}).get(game, {})
+                title = detail.get('title') if isinstance(detail, dict) else None
+                edition = manual_edition(target, title)
+                eligible = [provider for provider in providers or ()
+                            if provider.get('adapter') == 'archive-api'
+                            and provider.get('url') == 'https://archive.org/details/arcademanuals'
+                            and (not provider['systems'] or target[0] in provider['systems'])]
+                candidates = [provider for provider in providers or ()
+                              if provider['adapter'] == 'retrokit-metadata' and provider['url'] == RETROKIT_URL
+                              and (not provider['systems'] or target[0] in provider['systems'])]
+                if (edition and eligible) or (field(title, 240) and candidates):
+                    discovery[target] = edition, eligible if edition else [], candidates, title
+        else:
+            for game, target in catalog.targets.items():
+                if target in index:
+                    continue
+                row = approvals.get(target)
+                edition = row['edition'] if row else Path(target[1]).stem
+                eligible = [p for p in providers or ()
+                            if p['url'] == LIBRETRO_URL and p['adapter'] in ('cheat-reference', 'libretro-snapshot')
+                            and (not p['systems'] or target[0] in p['systems'])]
+                if not eligible:
+                    continue
+                matches = members.get((target[0], edition), [])
+                if matches:
+                    selected, state = select_libretro(row, matches, eligible)
+                    if selected:
+                        index[target] = selected
+                    else:
+                        member = matches[0]['member'] if len(matches) == 1 else f'{len(matches)} members'
+                        discovery[target] = state + ' · ' + edition[:80] + ' · ' + member[:90]
+                elif row:
+                    discovery[target] = 'No exact Libretro metadata match · ' + edition[:120]
+        if discovery or index:
+            state = 'queued'
+        elif providers and not index:
+            state = ('no exact native editions for Archive' if kind == 'manual'
+                     else 'waiting for licensed source and exact runtime evidence')
+        targets = [(existing.get(target) or opaque_id(self.key, target[1]), target)
+                   for target in sorted(index.keys() | discovery.keys())]
+        cycle = {'catalog': catalog, 'targets': targets, 'index': index, 'position': 0,
+                 'request': control['request'], 'completed': completed, 'discovery': discovery,
+                 'manual': control['request'] != completed, 'sourceStamp': stamp,
+                 'next': self.clock() + CYCLE_SECONDS, 'history': history, 'state': state, 'outcomes': {},
+                 'retrokit': None}
+        if not targets:
+            cycle['completed'] = control['request']
+        self.cycles[kind] = cycle
+        self.progress(kind, state, cycle)
+        return cycle
+
+    def source_stamp(self, kind):
+        stamps = []
+        names = [kind + '-sources.json']
+        if self.use_registry:
+            names.append(kind + '-providers.json')
+            if kind == 'manual':
+                names.append('retrokit-sources.json')
+        for name in names:
+            try:
+                stamps.append(list(file_stamp((self.root / name).stat())))
+            except FileNotFoundError:
+                stamps.append(None)
+        return stamps
+
+    def tick(self):
+        if not self.data.is_dir():
+            return
+        for offset in range(len(KINDS)):
+            kind = KINDS[(self.turn + offset) % len(KINDS)]
+            control = self.control(kind)
+            cycle = self.cycles.get(kind)
+            changed = control['request'] != (cycle['request'] if cycle else '')
+            if cycle is None and not control['automatic'] and changed:
+                self.start_cycle(kind, control, None)
+                cycle = self.cycles[kind]
+                changed = False
+            if not changed and not control['automatic'] and not (cycle and cycle['manual']):
+                if cycle is None or cycle['state'] != 'automatic off':
+                    if cycle:
+                        cycle['state'] = 'automatic off'
+                    self.progress(kind, 'automatic off', cycle)
+                continue
+            if (changed or cycle is None or cycle['catalog'] is not self.view()[0]
+                    or cycle['sourceStamp'] != self.source_stamp(kind)
+                    or cycle['state'] == 'automatic off'
+                    or cycle['position'] >= len(cycle['targets']) and self.clock() >= cycle['next']):
+                cycle = self.start_cycle(kind, control, cycle)
+            if cycle['position'] >= len(cycle['targets']):
+                cycle['manual'] = False
+                continue
+            if not cycle['manual'] and not control['automatic']:
+                continue
+            self.turn = (KINDS.index(kind) + 1) % len(KINDS)
+            game, target = cycle['targets'][cycle['position']]
+            row = cycle['index'].get(target)
+            try:
+                witness = self.guard()
+                start = self.clock()
+                view = self.view()
+                source_stamp = cycle['sourceStamp']
+                last = start
+
+                def check(force=False):
+                    nonlocal last
+                    if self.stop.is_set() or self.view() is not view or self.clock() - start >= 120:
+                        raise Pause('work interrupted')
+                    if force or self.clock() - last >= 0.20:
+                        if self.guard() != witness:
+                            raise Pause('cabinet activity changed')
+                        current = self.control(kind)
+                        if (current['request'] != control['request']
+                                or not (current['automatic'] or cycle['manual'])
+                                or self.source_stamp(kind) != source_stamp):
+                            raise Pause('scraper settings changed')
+                        last = self.clock()
+
+                if row is None:
+                    if kind == 'manual':
+                        result = self.discover_manual(game, target, cycle, check)
+                    else:
+                        result = cycle['discovery'][target]
+                        check(True)
+                else:
+                    result = self.process(kind, game, target, row, cycle['catalog'], check, source_stamp)
+            except Pause as error:
+                cycle['state'] = str(error)
+                self.progress(kind, str(error), cycle)
+                return
+            except (OSError, ValueError, KeyError, sqlite3.Error):
+                result = 'unavailable'
+            cycle['position'] += 1
+            outcome = result.split(' · ', 2)[0] if row is None else result
+            cycle['outcomes'][outcome] = cycle['outcomes'].get(outcome, 0) + 1
+            if cycle['position'] == len(cycle['targets']):
+                cycle['manual'] = False
+                cycle['completed'] = control['request']
+                cycle['next'] = self.clock() + CYCLE_SECONDS
+                result = 'pass complete · ' + result
+            cycle['state'] = result
+            cycle['history'] = [*cycle['history'][-7:], {'state': result, 'time': int(self.now())}]
+            self.progress(kind, result, cycle)
+            return
+
+    def request_slot(self, check, interval):
+        while self.clock() < self.next_request:
+            check()
+            self.stop.wait(min(0.1, max(0, self.next_request - self.clock())))
+        check(True)
+        self.next_request = self.clock() + interval
+
+    def metadata(self, url, check, interval):
+        self.request_slot(check, interval)
+        payload = bytearray()
+        limit = 1024 * 1024
+        with self.fetch(url) as response:
+            if response.status != 200 or response.headers.get('Content-Encoding', 'identity') != 'identity':
+                raise ValueError('Unexpected source metadata response')
+            while len(payload) <= limit:
+                check()
+                chunk = response.read1(min(CHUNK, limit + 1 - len(payload)))
+                if not chunk:
+                    check(True)
+                    return bytes(payload)
+                payload.extend(chunk)
+        raise ValueError('Source metadata exceeds size limit')
+
+    def retrokit_sources(self, check):
+        manifest = self.root / 'retrokit-sources.json'
+        snapshots = read_json(manifest, 32768)
+        if not isinstance(snapshots, dict) or snapshots.keys() - set(RETROKIT_SYSTEMS.values()):
+            raise ValueError('Invalid RetroKit source systems')
+        sources = {}
+        remaining = INDEX_LIMIT
+        for system, record in snapshots.items():
+            check(True)
+            path = sibling(manifest, record['file'], '.tsv')
+            pin = record['sha256']
+            raw = pinned_bytes(path, pin, min(remaining, 1024 * 1024))
+            remaining -= len(raw)
+            sources[system] = parse_sources(raw, pin)
+        check(True)
+        return sources
+
+    def retrokit_candidate(self, target, edition, title, providers, sources):
+        if not providers or target[0] not in RETROKIT_SYSTEMS:
+            return None
+        rows = (sources or {}).get(RETROKIT_SYSTEMS[target[0]])
+        if rows is None:
+            return 'RetroKit metadata unavailable'
+        name = edition if edition in rows else title
+        matches = {(languages, url) for languages, url in rows.get(name, ())
+                   if any(not provider['language'] or provider['language'] in languages for provider in providers)}
+        if not matches:
+            return 'No exact RetroKit name and language match'
+        if len(matches) > 1:
+            state = 'RetroKit ambiguous candidates'
+        elif name != edition:
+            state = 'RetroKit title candidate · edition unresolved'
+        else:
+            state = 'RetroKit edition-name candidate'
+        languages = sorted(','.join(languages) for languages, _ in matches)
+        return state + ' · rights and retrieval unverified · ' + name[:100] + ' · ' + languages[0][:40]
+
+    def discover_manual(self, game, target, cycle, check):
+        catalog, source_stamp = cycle['catalog'], cycle['sourceStamp']
+        if self.entry('manual', game, target):
+            return 'existing supplemental file'
+        native, _ = self.native_state('manual', game, target, {}, catalog, check)
+        if native != 'missing':
+            return native
+        edition, providers, retrokit, title = cycle['discovery'][target]
+        if retrokit and cycle['retrokit'] is None:
+            try:
+                cycle['retrokit'] = self.retrokit_sources(check)
+            except (OSError, ValueError, TypeError, KeyError):
+                cycle['retrokit'] = {}
+        candidate = self.retrokit_candidate(target, edition, title, retrokit, cycle['retrokit'])
+        if not providers:
+            return candidate or 'no supported manual source'
+        if self.provider_backoff.get('manual', 0) > self.now():
+            return candidate or 'retry scheduled'
+        path = Path(target[1])
+        stamps = self.identity_stamps((target[1],))
+        digest = self.file_hash(path, check)
+        for provider in providers:
+            interval = max(REQUEST_INTERVAL, 60 / (provider['rate_limit'] or 12))
+            request = build_request(dict(provider, capability='manual', enabled=True,
+                                         access_status='api_metadata_only'), edition, target[0])
+            try:
+                search = parse_response(self.metadata(request, check, interval),
+                                        provider_id=provider['id'], game_id=game)
+                if search['start'] or search['total'] > MAX_RESULTS:
+                    continue
+                hits = [hit for hit in search['candidates']
+                        if hit['title'] in (edition + ' Manual', edition + ' - Manual')]
+                if len(hits) > 4:
+                    return 'ambiguous Archive results'
+                items = []
+                for hit in hits:
+                    identifier = hit['identifier']
+                    metadata = decode_metadata(self.metadata('https://archive.org/metadata/' + identifier,
+                                                             check, interval))
+                    item = licensed_manual(metadata, identifier, target[0], edition, provider['language'])
+                    if item and approved_url('manual', item['url']):
+                        items.append(item)
+            except HTTPError as error:
+                error.close()
+                if error.code in (429, 503):
+                    self.provider_backoff['manual'] = self.now() + 900
+                    return 'retry scheduled'
+                continue
+            if len(items) == 1:
+                if self.identity_stamps((target[1],)) != stamps:
+                    raise Pause('edition changed during discovery')
+                row = dict(system=target[0], romSha256=digest, edition=edition,
+                           items=[(items[0], interval)])
+                return self.process('manual', game, target, row, catalog, check, source_stamp,
+                                    automatic_source=True)
+        return candidate or 'no exact openly licensed manual'
+
+    def file_hash(self, path, check):
+        with regular_file(path) as (stream, stamp):
+            if stamp[2] > 256 * 1024 * 1024:
+                raise ValueError('Identity file exceeds verification limit')
+            key = path, stamp
+            if key in self.hashes:
+                return self.hashes[key]
+            hasher = hashlib.sha256()
+            while chunk := stream.read(CHUNK):
+                check()
+                hasher.update(chunk)
+            if stamp != file_stamp(os.fstat(stream.fileno())):
+                raise ValueError('Identity file changed')
+        with regular_file(path) as (_, visible):
+            if visible != stamp:
+                raise ValueError('Identity file replaced')
+        if len(self.hashes) >= 1024:
+            self.hashes.clear()
+        self.hashes[key] = hasher.hexdigest()
+        return self.hashes[key]
+
+    def native_state(self, kind, game, target, row, catalog, check):
+        # Membership and document evidence come from the fresh native gamelist.
+        projection = SimpleNamespace(saved_native=catalog.saved_native,
+                                     games={game: True}, targets={game: target})
+        result = installed_document_inventory(projection, game, target,
+                                              'nativeManual' if kind == 'manual' else 'nativeTips',
+                                              check, self.gamelist)
+        if result.state != 'missing' or kind == 'manual':
+            return result.state, result.witness
+        scope_stamps = {}
+        for name, scope in row['nativeScopes'].items():
+            fd = directory(Path(name))
+            try:
+                stamp = file_stamp(os.fstat(fd))
+                unrelated, matching = set(scope['unrelated']), set(scope['matching'])
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        check()
+                        if entry.name in matching:
+                            return 'native-reference', None
+                        if entry.name not in unrelated or not entry.is_file(follow_symlinks=False):
+                            return 'incomplete', None
+                with regular_directory(Path(name)) as current:
+                    if stamp != current or stamp != file_stamp(os.fstat(fd)):
+                        return 'incomplete', None
+                scope_stamps[name] = list(stamp)
+            finally:
+                os.close(fd)
+        return 'missing', {**result.witness, 'cheats': scope_stamps}
+
+    def process(self, kind, game, target, row, catalog, check, source_stamp, *, automatic_source=False):
+        approval = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+        native, witness = self.native_state(kind, game, target, row, catalog, check)
+        if native != 'missing':
+            self.record(kind, game, target, native, approval)
+            return native
+        identity_files = {target[1]: row['romSha256']}
+        if kind == 'cheat':
+            identity_files.update(row['runtime']['files'])
+        stamps = self.identity_stamps(identity_files)
+        if self.file_hash(Path(target[1]), check) != row['romSha256']:
+            self.record(kind, game, target, 'edition changed', approval)
+            return 'edition changed'
+        if kind == 'cheat' and any(self.file_hash(Path(path), check) != pin
+                                   for path, pin in row['runtime']['files'].items()):
+            self.record(kind, game, target, 'runtime changed', approval)
+            return 'runtime changed'
+        with self.database() as db:
+            previous = db.execute('SELECT approval, retry, ready FROM results WHERE kind=? AND game=?',
+                                  (kind, game)).fetchone()
+        if self.entry(kind, game, target, approval):
+            return 'existing supplemental file'
+        if (self.provider_backoff.get(kind, 0) > self.now()
+                or previous and previous[0] == approval and previous[2] > self.now()):
+            return 'retry scheduled'
+        old_retries = previous[1] if previous and previous[0] == approval else 0
+        if self.identity_stamps(identity_files) != stamps:
+            raise Pause('identity changed')
+
+        def still_missing():
+            nonlocal witness
+            if self.source_stamp(kind) != source_stamp or self.identity_stamps(identity_files) != stamps:
+                return False
+            native, witness = self.native_state(kind, game, target, row, catalog, check)
+            return native == 'missing'
+
+        for item, interval in row['items']:
+            try:
+                digest, size, stamp, public = self.retrieve(kind, row, item, check, still_missing, interval)
+            except HTTPError as error:
+                error.close()
+                if error.code == 429 or error.code == 503 and error.headers.get('Retry-After'):
+                    delay = error.headers.get('Retry-After', '')
+                    delay = int(delay) if delay.isascii() and delay.isdigit() and len(delay) <= 8 else 900
+                    retry = min(8, old_retries + 1)
+                    ready = self.now() + max(60, min(delay, 86400))
+                    self.record(kind, game, target, 'retry scheduled', approval, retry=retry, ready=ready)
+                    self.provider_backoff[kind] = ready
+                    return 'retry scheduled'
+                continue
+            except (OSError, ValueError):
+                continue
+            self.record(kind, game, target, 'stored', approval, digest, size, public,
+                        {'payload': stamp, 'identity': stamps, 'source': source_stamp[0], 'native': witness,
+                         **({'policy': MANUAL_POLICY} if automatic_source else {})})
+            return 'stored'
+        retry = min(8, old_retries + 1)
+        self.record(kind, game, target, 'retry scheduled', approval,
+                    retry=retry, ready=self.now() + min(86400, 60 * 2 ** retry))
+        return 'retry scheduled'
+
+    def record(self, kind, game, target, state, approval, digest=None, size=None, public=None, stamp=None,
+               retry=0, ready=0):
+        with self.database() as db:
+            db.execute('INSERT OR REPLACE INTO results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                       (kind, game, json.dumps(target), state, approval, digest, size,
+                        json.dumps(public), json.dumps(stamp), retry, ready))
+
+    def payload(self, digest):
+        return self.payload_dir / (digest + '.content')
+
+    def retrieve(self, kind, row, item, check, missing, interval):
+        digest, size = item.get('sha256'), item['bytes']
+        path = self.payload(digest) if digest else None
+        stage = self.payload_dir / STAGE
+        if self.storage is None:
+            stage.unlink(missing_ok=True)
+        source = path
+        staging = False
+        try:
+            if path is None or not path.exists():
+                check(True)
+                if self.storage is None:
+                    self.local_budget(size, check)
+                self.request_slot(check, interval)
+                if not missing():
+                    raise Pause('native inventory changed')
+                check(True)
+                source = stage
+                staging = True
+                writer = self.storage.stage(size) if self.storage else self.local_stage(stage)
+                with writer as stream, self.fetch(item['url']) as response:
+                    if (response.status != 200 or response.headers.get('Content-Encoding', 'identity') != 'identity'
+                            or response.headers.get('Content-Length') not in (None, str(size))):
+                        raise ValueError('Unexpected source response')
+                    remaining = size
+                    while remaining:
+                        check()
+                        chunk = response.read1(min(CHUNK, remaining))
+                        if not chunk:
+                            raise ValueError('Truncated source payload')
+                        stream.write(chunk)
+                        remaining -= len(chunk)
+                    check()
+                    if response.read1(1):
+                        raise ValueError('Oversized source payload')
+            if self.storage is not None:
+                self.storage.verify()
+            actual = self.file_hash(source, check)
+            if digest is None:
+                checksum = hashlib.sha1()
+                with regular_file(source) as (stream, _):
+                    while chunk := stream.read(CHUNK):
+                        check()
+                        checksum.update(chunk)
+                if checksum.hexdigest() != item['sha1']:
+                    raise ValueError('Archive file checksum mismatch')
+                digest = actual
+                path = self.payload(digest)
+            elif actual != digest:
+                raise ValueError('Source hash mismatch')
+            with regular_file(source) as (stream, stamp):
+                if stamp[2] != size:
+                    raise ValueError('Wrong source size')
+                if kind == 'manual':
+                    if stream.read(5) != b'%PDF-':
+                        raise ValueError('Not a PDF')
+                    stream.seek(max(0, size - 1024))
+                    if not stream.read().rstrip().endswith(b'%%EOF'):
+                        raise ValueError('Incomplete PDF')
+                    public = {'edition': row['edition'], 'source': item['source'], 'rights': item['rights'],
+                              'readability': item['validationEvidence']}
+                else:
+                    payload = stream.read(size).decode('utf-8-sig')
+                    labels = (parse_member('libretro-snapshot', item['member'], row['runtime'], payload)
+                              if item.get('adapter') == 'libretro-snapshot' else parse_cht(payload, imported=True))
+                    if not labels:
+                        raise ValueError('Unsupported cheat file')
+                    runtime = row['runtime']
+                    public = {key: runtime[key] for key in ('emulator', 'emulatorVersion', 'core',
+                                                           'coreVersion', 'region', 'revision')}
+                    public.update(system=row['system'], format='retroarch-cht', labels=labels,
+                                  instructions=['Review the matched cheat descriptions below.'],
+                                  source=item['source'], provenance=item['rights'], supplemental=True)
+                    if item.get('adapter') == 'libretro-snapshot':
+                        public['provenance'] = (f"{item['attribution']} · {item['rights']} · "
+                                                f"Libretro {item['commit']}/{item['member']} · "
+                                                f"{item['rightsEvidence']}")
+            if not missing():
+                raise Pause('native inventory changed')
+            check(True)
+            if staging:
+                if self.storage is not None:
+                    self.storage.publish(digest)
+                    staging = False
+                else:
+                    disk = shutil.disk_usage(self.payload_dir)
+                    if not has_headroom(disk.free, disk.total, RESERVE):
+                        raise OSError('Destination free-space floor reached')
+                    stage.replace(path)
+                    fd = directory(self.payload_dir)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+            if self.storage is not None:
+                self.storage.verify()
+            with regular_file(path) as (_, stamp):
+                return digest, size, stamp, public
+        finally:
+            if self.storage is None:
+                stage.unlink(missing_ok=True)
+            elif staging:
+                self.storage.abort()
+
+    def local_budget(self, size, check):
+        used = 0
+        with os.scandir(self.payload_dir) as entries:
+            for entry in entries:
+                check()
+                if entry.name.endswith('.content'):
+                    info = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ValueError('Invalid storage entry')
+                    used += info.st_size
+        disk = shutil.disk_usage(self.payload_dir)
+        if used + size > BUDGET or not has_headroom(disk.free, disk.total, size + RESERVE):
+            raise OSError('Storage budget or free-space floor reached')
+
+    @staticmethod
+    @contextmanager
+    def local_stage(path):
+        with path.open('xb') as stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    @staticmethod
+    def identity_stamps(paths):
+        stamps = {}
+        for path in paths:
+            with regular_file(Path(path)) as (_, stamp):
+                stamps[path] = list(stamp)
+        return stamps
+
+    def entry(self, kind, game, target, approval=None):
+        try:
+            if not (self.data / 'scrapers.sqlite').is_file():
+                return None
+            uri = (self.data / 'scrapers.sqlite').absolute().as_uri() + '?mode=ro'
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as db:
+                result = db.execute("""SELECT approval,digest,size,public,stamp FROM results
+                    WHERE kind=? AND game=? AND target=? AND state='stored'""",
+                                    (kind, game, json.dumps(target))).fetchone()
+            if not result or approval is not None and result[0] != approval:
+                return None
+            if not digest_field(result[1]):
+                return None
+            receipt = json.loads(result[4])
+            if 'policy' in receipt:
+                source_current = kind == 'manual' and receipt['policy'] == MANUAL_POLICY
+            else:
+                approved_source = self.source_stamp(kind)[0]
+                source_current = approved_source is not None and approved_source == receipt['source']
+            if (not source_current
+                    or receipt['identity'] != self.identity_stamps(receipt['identity'])
+                    or not document_witness_current(receipt['native'])):
+                return None
+            for name, expected in receipt['native'].get('cheats', {}).items():
+                with regular_directory(Path(name)) as current:
+                    if list(current) != expected:
+                        return None
+            if self.storage is not None:
+                self.storage.verify()
+            path = self.payload(result[1])
+            with regular_file(path) as (_, stamp):
+                if list(stamp) != receipt['payload']:
+                    return None
+            return path, result[2], json.loads(result[3]), stamp
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            return None
+
+    def manual(self, game, target):
+        if result := self.entry('manual', game, target):
+            path, size, public, _ = result
+            return Manual(path, size, **public)
+
+
+@contextmanager
+def regular_directory(path):
+    fd = directory(path)
+    try:
+        yield file_stamp(os.fstat(fd))
+    finally:
+        os.close(fd)

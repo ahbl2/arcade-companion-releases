@@ -2,6 +2,9 @@
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 import re
+import time
+
+from maintenance_admission import MAX_STATUS_AGE, Observation as MaintenanceObservation
 
 from launch import LaunchError
 from native_launch import (
@@ -149,6 +152,64 @@ def build_observation(sample):
         healthy = False
     return Observation(sample.sampled_ns, sample.boot_ticks, frontend, healthy, state,
                        processes, sample.effective_target, event)
+
+
+@dataclass(frozen=True)
+class MaintenanceWitness:
+    """Accepted collector evidence in the same monotonic clock as CabinetSample."""
+    frontend: Generation
+    sampled_ns: int
+    activity_generation: int
+    input_healthy: bool
+    last_input_ns: int
+    launching: bool
+    demo: bool
+    navigating: bool
+    scraper_or_update: bool
+
+
+class MaintenanceObserver:
+    """Combine native browsing/process evidence with independent activity coverage."""
+
+    def __init__(self, collect, *, clock=time.monotonic_ns, now=time.time):
+        self.collect = collect
+        self.clock = clock
+        self.now = now
+        self.previous = None
+        self.since = None
+        self.generation = 0
+
+    def __call__(self):
+        try:
+            sample, witness = self.collect()
+            observed = build_observation(sample)
+            now_ns, now = self.clock(), self.now()
+            limit = MAX_STATUS_AGE * 1_000_000_000
+            if (observed.healthy is not True or observed.state != 'browsing'
+                    or observed.emulators != () or not valid_generation(observed.frontend, observed.boot_ticks)
+                    or type(witness) is not MaintenanceWitness or witness.frontend != observed.frontend
+                    or any(type(value) is not int for value in (
+                        observed.sampled_ns, witness.sampled_ns, witness.last_input_ns, witness.activity_generation))
+                    or witness.activity_generation < 0
+                    or not 0 <= now_ns - observed.sampled_ns <= limit
+                    or not 0 <= now_ns - witness.sampled_ns <= limit
+                    or not 0 <= witness.last_input_ns <= witness.sampled_ns
+                    or witness.input_healthy is not True or any(flag is not False for flag in (
+                        witness.launching, witness.demo, witness.navigating, witness.scraper_or_update))):
+                raise ValueError('Activity coverage unavailable')
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.previous = None
+            return None
+        sampled_ns = min(observed.sampled_ns, witness.sampled_ns)
+        identity = observed.frontend, sample.es_state, witness.activity_generation, witness.last_input_ns
+        if (self.previous is None or identity != self.previous[0]
+                or not 0 <= sampled_ns - self.previous[1] <= limit):
+            self.generation += 1
+            self.since = max(sampled_ns, witness.last_input_ns)
+        self.previous = identity, sampled_ns
+        return MaintenanceObservation(now - (now_ns - sampled_ns) / 1e9,
+                                      now - (now_ns - self.since) / 1e9,
+                                      self.generation, True, False, False, False, False, False)
 
 
 class BoundaryTransport:

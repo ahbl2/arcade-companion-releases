@@ -16,6 +16,7 @@ SEED = Path(__file__).resolve().parent / 'config' / 'document-providers-v1.json'
 DESTINATIONS = {
     'official-api': {'https://www.screenscraper.fr/'},
     'archive-api': {'https://archive.org/details/arcademanuals'},
+    'retrokit-metadata': {'https://archive.org/details/retrokit-manuals'},
     'catalog-index': {
         'https://www.gamesdatabase.org/all_manuals',
         'https://www.progettosnaps.net/',
@@ -40,7 +41,7 @@ DESTINATIONS.update({
     'pugsy-xml-snapshot': {CHEAT_SEEDS[2][2]},
 })
 CAPABILITIES = {
-    'manual': ('official-api', 'archive-api', 'catalog-index', 'fixture'),
+    'manual': ('official-api', 'archive-api', 'retrokit-metadata', 'catalog-index', 'fixture'),
     'cheat': ('cheat-reference', 'fixture', 'libretro-snapshot', 'fbneo-snapshot', 'pugsy-xml-snapshot'),
 }
 ACCESS_STATUSES = (
@@ -68,7 +69,9 @@ def access_allows_enablement(record):
         return False
     if adapter == 'fixture':
         return status != 'written_permission_verified' or bool(evidence.strip())
-    if adapter == 'archive-api':
+    if adapter in ('archive-api', 'retrokit-metadata') or (
+            adapter == 'cheat-reference' and record['url'] == CHEAT_SEEDS[0][2]
+            and status == 'api_metadata_only'):
         return status == 'api_metadata_only'
     return status == 'written_permission_verified' and bool(evidence.strip())
 

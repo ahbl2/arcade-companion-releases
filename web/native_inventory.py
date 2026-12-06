@@ -1,4 +1,4 @@
-"""Incremental inventory over explicitly reviewed, bounded fixture scopes."""
+"""Bounded native document inventory and reviewed fixture reconciliation."""
 import hashlib
 import json
 import os
@@ -8,8 +8,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from xml.etree.ElementTree import ParseError
+
+from collect_native_evidence import MAX_GAMELIST_BYTES, MAX_ROWS, directory, metadata, stable_file
+from enrichment import ROM_ROOTS, identity, parse_gamelist
 from native_documents import MAX_RECEIPT_BYTES, receipt_record
-from shared_media import DIRECTORY_FLAGS, LIMITS, encode, file_stamp, valid_content
+from shared_media import DIRECTORY_FLAGS, DOCUMENTS, LIMITS, encode, file_stamp, reference, valid_content
 
 CHUNK = 65_536
 MAX_FILE = 64 * 1024 * 1024
@@ -40,6 +44,152 @@ class Inventory:
     state: str
     digests: frozenset = frozenset()
     receipt: bytes | None = None
+    witness: dict | None = None
+
+
+def directory_stamp(path, *, known=None, check=lambda: None):
+    fd = directory(path)
+    try:
+        stamp = file_stamp(os.fstat(fd))
+        if known is not None:
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    check()
+                    if entry.name not in known or not entry.is_file(follow_symlinks=False):
+                        raise ValueError('Unmapped native document')
+            if file_stamp(os.fstat(fd)) != stamp:
+                raise OSError('Native document directory changed during inventory')
+        return stamp
+    finally:
+        os.close(fd)
+
+
+def document_directory(root, folder, known=None, check=lambda: None):
+    """An absent directory needs a stable existing parent as its witness."""
+    stamps = []
+    for index, path in enumerate((root, root / 'media', root / 'media' / folder)):
+        try:
+            stamps.append(directory_stamp(path, known=known if index == 2 else None, check=check))
+        except FileNotFoundError:
+            if not stamps:
+                raise
+            break
+    return stamps
+
+
+class InstalledGamelist:
+    """Keep one parsed system snapshot, keyed by current file and directory stamps."""
+
+    def __init__(self):
+        self.snapshot = None
+        self.document_stamps = {}
+
+    def read(self, root, system, scope, check):
+        check()
+        stamp = metadata(root / 'gamelist.xml')
+        root_stamp = directory_stamp(root)
+        key = scope, stamp, root_stamp
+        if self.snapshot is not None and self.snapshot[0] == key:
+            return self.snapshot
+        raw, stamp, root_stamp = stable_file(root, 'gamelist.xml', MAX_GAMELIST_BYTES, check=check)
+        rows = {}
+        assigned = {kind: set() for kind in DOCUMENTS}
+        try:
+            for index, row in enumerate(parse_gamelist(system, scope, raw, evidence=True), 1):
+                check()
+                path = row['path']
+                if (index > MAX_ROWS or not identity(system, path) or not path.startswith(scope + '/')
+                        or path in rows):
+                    raise ValueError('Invalid or ambiguous native gamelist')
+                rows[path] = row['manual'], row['tips']
+                for kind, (tag, folder, _) in DOCUMENTS.items():
+                    prefix = 'media/' + folder + '/'
+                    if row[tag] is not None:
+                        relative = reference(kind, row[tag].removeprefix(scope + '/'))
+                        if relative and relative.startswith(prefix):
+                            assigned[kind].add(relative[len(prefix):])
+        except (ValueError, ParseError, RecursionError):
+            rows = {}
+        key = scope, {'status': 'observed', 'stamp': stamp}, root_stamp
+        if key != (scope, metadata(root / 'gamelist.xml'), directory_stamp(root)):
+            raise ValueError('Native gamelist changed during parsing')
+        check()
+        self.document_stamps.clear()
+        self.snapshot = key, rows, assigned
+        return self.snapshot
+
+    def document_scope(self, root, folder, known, check):
+        stamps = document_directory(root, folder)
+        if self.document_stamps.get(folder) != stamps:
+            if document_directory(root, folder, known, check) != stamps:
+                raise ValueError('Native document directory changed during inventory')
+            self.document_stamps[folder] = stamps
+        return stamps
+
+
+def installed_document_inventory(catalog, game_id, target, kind, check, gamelist=None):
+    """Recheck one exact installed target. Never use cache absence as evidence."""
+    saved = getattr(catalog, 'saved_native', None)
+    generation = saved.get('generation') if isinstance(saved, dict) else None
+    if (kind not in DOCUMENTS or not isinstance(generation, str) or not DIGEST.fullmatch(generation)
+            or saved.get('cacheOnly') is not True
+            or game_id not in catalog.games or catalog.targets.get(game_id) != target
+            or not isinstance(target, tuple) or len(target) != 2 or not identity(*target)):
+        return Inventory('unknown')
+    system, path = target
+    scope = next((prefix + system for prefix in ROM_ROOTS if path.startswith(prefix + system + '/')), None)
+    if scope is None or len(path) > 4096 or path.count('/') > 32:
+        return Inventory('unknown')
+    root = Path(scope)
+    tag, folder, _ = DOCUMENTS[kind]
+    column = 0 if tag == 'manual' else 1
+    try:
+        check()
+        rom_path = root / path[len(scope) + 1:]
+        rom = metadata(rom_path)
+        if rom['status'] != 'observed':
+            return Inventory('incomplete')
+        gamelist = gamelist or InstalledGamelist()
+        (_, stamp, root_stamp), rows, assigned = gamelist.read(root, system, scope, check)
+        if path not in rows:
+            return Inventory('incomplete')
+        candidate = rows[path][column]
+        if candidate is not None:
+            relative = reference(kind, candidate.removeprefix(scope + '/'))
+            if relative is None:
+                return Inventory('incomplete')
+            result = 'native-reference'
+        else:
+            check()
+            # A file referenced by another exact gamelist row is accounted for.
+            # Any unreferenced item keeps coverage incomplete.
+            stamps = gamelist.document_scope(root, folder, assigned[kind], check)
+            if stamps[0] != root_stamp:
+                return Inventory('incomplete')
+            result = 'missing'
+        check()
+        if (metadata(root / 'gamelist.xml') != stamp
+                or metadata(rom_path) != rom
+                or directory_stamp(root) != root_stamp
+                or (candidate is None and document_directory(root, folder) != stamps)):
+            return Inventory('incomplete')
+        current = getattr(catalog, 'saved_native', None)
+        if (not isinstance(current, dict) or current.get('cacheOnly') is not True
+                or current.get('generation') != generation or game_id not in catalog.games
+                or catalog.targets.get(game_id) != target):
+            return Inventory('incomplete')
+        witness = ({'scope': scope, 'folder': folder, 'gamelist': list(stamp['stamp']),
+                    'directories': [list(item) for item in stamps]} if candidate is None else None)
+        return Inventory(result, witness=witness)
+    except (OSError, ValueError, ParseError, RecursionError):
+        return Inventory('incomplete')
+
+
+def document_witness_current(witness):
+    root = Path(witness['scope'])
+    stamp = metadata(root / 'gamelist.xml')
+    return (stamp['status'] == 'observed' and list(stamp['stamp']) == witness['gamelist']
+            and [list(item) for item in document_directory(root, witness['folder'])] == witness['directories'])
 
 
 class FixtureInventory:

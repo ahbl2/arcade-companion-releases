@@ -1,4 +1,4 @@
-"""Bounded Internet Archive manual discovery. Results require item review."""
+"""Bounded Internet Archive manual metadata discovery."""
 import json
 import re
 from time import monotonic
@@ -92,17 +92,21 @@ def _text(value, limit=MAX_TEXT):
     return None
 
 
+def decode_metadata(payload):
+    try:
+        return json.loads(payload.decode('utf-8'), object_pairs_hook=_unique,
+                          parse_constant=_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ValueError('Invalid Archive metadata JSON') from error
+
+
 def parse_response(payload, *, provider_id, game_id):
     """Return review-only candidates from one bounded Advanced Search response."""
     if (not isinstance(payload, bytes) or len(payload) > MAX_RESPONSE_BYTES
             or not isinstance(provider_id, str) or not 1 <= len(provider_id) <= 128
             or not isinstance(game_id, str) or not 1 <= len(game_id) <= 64):
         raise ValueError('Invalid Archive search capture')
-    try:
-        data = json.loads(payload.decode('utf-8'), object_pairs_hook=_unique,
-                          parse_constant=_constant)
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
-        raise ValueError('Invalid Archive search JSON') from error
+    data = decode_metadata(payload)
     response = data.get('response') if isinstance(data, dict) else None
     docs = response.get('docs') if isinstance(response, dict) else None
     total = response.get('numFound') if isinstance(response, dict) else None
