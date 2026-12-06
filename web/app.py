@@ -43,6 +43,7 @@ STATIC = {'/': ('index.html', 'text/html; charset=utf-8'),
 SOURCE_SETTINGS = ('/settings/manual-sources', '/settings/cheat-sources')
 SETTINGS_ROUTES = ('/settings', *SOURCE_SETTINGS, '/settings/lcd',
                    '/settings/maintenance', '/settings/system', '/settings/logs')
+SCRAPER_PROGRESS = tuple(path + '/progress' for path in SOURCE_SETTINGS)
 SETTINGS_LOGOUT = '/settings/logout'
 SETTINGS_IMPORT = '/settings/import'
 SETTINGS_IMPORT_LIMIT = 16 * 1024 * 1024 + 256 * 1024 + 8192
@@ -73,12 +74,12 @@ def scraper_activity(authority):
         backend.request('GET', '/internal/scraper-activity')
         response = backend.getresponse()
         if response.status == 200:
-            return json.loads(response.read(1024)).get('generation')
+            return json.loads(response.read(1024))
     except (OSError, HTTPException, ValueError, AttributeError):
         pass
     finally:
         backend.close()
-    return None
+    return {'reason': 'activity unavailable'}
 
 
 class LimitedBody:
@@ -207,9 +208,11 @@ class Handler(BaseHTTPRequestHandler):
                 if len(body) != int(lengths[0]):
                     return self.respond(400, {'error': 'body'})
             headers['Content-Type'] = types[0]
-        if not self.server.settings_slots.acquire(blocking=False):
+        progress = path in SCRAPER_PROGRESS
+        slots = self.server.scraper_progress_slot if progress else self.server.settings_slots
+        if not slots.acquire(blocking=False):
             return self.respond(503, {'error': 'settings-busy'})
-        backend = SettingsConnection(self.server.authority, timeout=660)
+        backend = SettingsConnection(self.server.authority, timeout=2 if progress else 660)
         try:
             backend.request(self.command, path, body=body, headers=headers)
             response = backend.getresponse()
@@ -224,7 +227,7 @@ class Handler(BaseHTTPRequestHandler):
                              b'<p><a href="/settings">Reconnect to Settings</a> | <a href="/">Back to library</a></p>', 'text/html; charset=utf-8')
         finally:
             backend.close()
-            self.server.settings_slots.release()
+            slots.release()
         self.send_response(response.status)
         for name in ('Content-Type', 'Cache-Control', 'Content-Security-Policy',
                      'X-Content-Type-Options', 'Referrer-Policy', 'Set-Cookie', 'Location'):
@@ -356,7 +359,7 @@ class Handler(BaseHTTPRequestHandler):
         if lan and (not self.path.startswith('/') or url.scheme or url.netloc or url.fragment):
             return self.respond(400, {'error': 'request'})
         path = url.path
-        if self.installed_settings() and (self.path in SETTINGS_ROUTES or self.path == '/?view=settings'):
+        if self.installed_settings() and (self.path in (*SETTINGS_ROUTES, *SCRAPER_PROGRESS) or self.path == '/?view=settings'):
             if self.path == '/?view=settings':
                 self.send_response(303)
                 self.send_header('Location', '/settings')
@@ -599,6 +602,7 @@ class Server(ThreadingHTTPServer):
         self.admin, self.cheats = admin, cheats
         self.manual_slots = BoundedSemaphore(2)
         self.settings_slots = BoundedSemaphore(2)
+        self.scraper_progress_slot = BoundedSemaphore(1)
 
     def server_bind(self):
         if not self.lan_read_only:

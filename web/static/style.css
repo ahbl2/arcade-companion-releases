@@ -250,3 +250,18 @@ img[data-art-kind="logo"] {
   .source-mobile-label { display: inline; color: var(--muted); }
   .source-fields { grid-template-columns: minmax(0, 1fr); }
 }
+
+[data-scraper-progress] {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+[data-scraper-progress] progress {
+  width: 100%;
+  height: 0.8rem;
+  accent-color: #8fa8ff;
+}
+
+[data-scraper-refresh]:empty {
+  display: none;
+}

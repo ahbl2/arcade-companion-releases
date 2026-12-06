@@ -1,3 +1,5 @@
-Manual and cheat automatic runs default to on independently and preserve a saved off preference. Run checks only the selected capability. The worker waits for one second of stable menu observations and pauses when play starts, the cabinet is busy, or activity is unknown.
+RC5 improves the manual and cheat scraper dashboard with automatic progress refresh, current game and source, outcome counts, downloaded bytes and recent results. Source-eligible counts are separate from the library total.
 
-Enable Internet Archive under Manual Sources to look for exact-edition public PDFs with recognized open-license or public-domain metadata. Recalbox content takes priority. Libretro discovery can select commit-pinned cheats with reviewed item rights and an exact installed runtime match. RetroKit reports candidates from pinned manual metadata. Cheat guidance never activates cheats.
+Scrapers recognize verified video screensaver, sleep and resume activity and pause during gameplay, launches or uncertain activity. Existing native content takes priority. Automatic preferences remain independent and saved.
+
+A separately maintained provider helper upgrade is required on installations using the RC3 provider policy to enable Libretro metadata discovery or RetroKit. The application update alone does not replace that helper. Libretro still requires reviewed exact-runtime source data; RetroKit remains candidate-only. Actual cabinet acquisition acceptance is pending.

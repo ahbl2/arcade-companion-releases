@@ -1043,28 +1043,82 @@ function navigate(destination, focus = true, scroll = 0) {
   if (!reuseDetailTab(undefined, focus)) render(focus, scroll);
 }
 
-document.addEventListener('click', event => {
-  const anchor = event.target.closest('a[data-nav]');
-  if (!anchor || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-  event.preventDefault();
-  navigate(anchor.href, true, Number(anchor.dataset.scroll || 0));
-});
+function watchScraperProgress(panel) {
+  const status = document.querySelector('[data-scraper-refresh]');
+  let timer;
+  let pending = false;
+  let delay = 6000;
 
-document.querySelector('#search').addEventListener('submit', event => {
-  event.preventDefault();
-  const params = new URLSearchParams(location.search);
-  if (!(home?.generation || home?.savedNative) || !['favorites', 'history', 'cabinet-favorites'].includes(params.get('view'))) {
-    params.set('view', 'browse');
+  async function refresh() {
+    if (pending || document.hidden) return;
+    pending = true;
+    try {
+      const response = await fetch(panel.dataset.scraperProgress, {
+        cache: 'no-store', signal: AbortSignal.timeout(4000),
+      });
+      if (response.status === 403) {
+        status.textContent = 'Settings session ended. Refresh sources to sign in.';
+        document.removeEventListener('visibilitychange', schedule);
+        return;
+      }
+      if (!response.ok) throw new Error('progress unavailable');
+      const markup = new DOMParser().parseFromString(await response.text(), 'text/html');
+      const report = markup.querySelector('[data-progress-report]');
+      if (!report) throw new Error('progress unavailable');
+      if (panel.firstElementChild?.outerHTML !== report.outerHTML) panel.replaceChildren(report);
+      delay = 6000;
+      status.textContent = '';
+    } catch {
+      delay = 18000;
+      status.textContent = 'Progress refresh unavailable. Retrying while this page is visible.';
+    } finally {
+      pending = false;
+    }
+    schedule();
   }
-  params.set('q', query.value.trim());
-  params.delete('page');
-  navigate('/?' + params);
-});
 
-history.scrollRestoration = 'manual';
-window.addEventListener('popstate', () => {
-  const scroll = history.state?.scroll;
-  const focus = main.contains(document.activeElement);
-  if (!reuseDetailTab(scroll, focus)) render(true, scroll || 0);
-});
-render();
+  function schedule() {
+    clearTimeout(timer);
+    if (!document.hidden) timer = setTimeout(refresh, delay);
+  }
+
+  document.addEventListener('visibilitychange', schedule);
+  schedule();
+}
+
+function startPage() {
+  const panel = document.querySelector('[data-scraper-progress]');
+  if (panel) {
+    watchScraperProgress(panel);
+    return;
+  }
+  if (document.body.classList.contains('settings-body')) return;
+
+  document.addEventListener('click', event => {
+    const anchor = event.target.closest('a[data-nav]');
+    if (!anchor || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    navigate(anchor.href, true, Number(anchor.dataset.scroll || 0));
+  });
+
+  document.querySelector('#search').addEventListener('submit', event => {
+    event.preventDefault();
+    const params = new URLSearchParams(location.search);
+    if (!(home?.generation || home?.savedNative) || !['favorites', 'history', 'cabinet-favorites'].includes(params.get('view'))) {
+      params.set('view', 'browse');
+    }
+    params.set('q', query.value.trim());
+    params.delete('page');
+    navigate('/?' + params);
+  });
+
+  history.scrollRestoration = 'manual';
+  window.addEventListener('popstate', () => {
+    const scroll = history.state?.scroll;
+    const focus = main.contains(document.activeElement);
+    if (!reuseDetailTab(scroll, focus)) render(true, scroll || 0);
+  });
+  render();
+}
+
+startPage();

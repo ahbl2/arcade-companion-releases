@@ -90,6 +90,8 @@ OFFER_V2 = 'arcade-pi-update-v2'
 VERSION = re.compile(r'(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:-rc\.([1-9][0-9]{0,5}))?')
 PROVIDER_PATHS = {SETTINGS + '/manual-sources': 'manual', SETTINGS + '/cheat-sources': 'cheat'}
 ADMIN_PATHS = tuple(SECTIONS)
+SCRAPER_PROGRESS = {path + '/progress': kind for path, kind in PROVIDER_PATHS.items()}
+LEGACY_PROVIDER_POLICY = '8f5fd8f0041a6259ed110915ab6826225954bf3d30bd7541cbd6c2137f939a47'
 SCRAPER_WRITES = ('scraper-run', 'scraper-auto-on', 'scraper-auto-off')
 PROVIDER_WRITES = ('add', 'edit', 'disable', 'delete', 'reorder', *SCRAPER_WRITES)
 SCRAPER_ROOT = PRIVATE.parent / 'arcade-scrapers'
@@ -295,7 +297,11 @@ class GameInSession(ValueError):
     """Current native game event corroborated by the exact emulator process."""
 
 
-def snapshot(proc, state, frontend, extra_busy, *, allow_idle=False, for_launch=False):
+class ScraperActivityDenied(ValueError):
+    pass
+
+
+def snapshot(proc, state, frontend, extra_busy, *, allow_idle=False, for_launch=False, for_scraper=False):
     def identity(info):
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
@@ -320,7 +326,11 @@ def snapshot(proc, state, frontend, extra_busy, *, allow_idle=False, for_launch=
                    and fields.get('Emulator') == 'libretro'
                    and rom.startswith(('/recalbox/share/roms/', '/recalbox/share_init/roms/'))
                    and '..' not in Path(rom).parts)
-    if fields.get('Version') != '2.0' or not (menu or idle or (for_launch and (clip or resumed)) or game_sample):
+    permitted = menu or idle or (for_launch and clip) or ((for_launch or for_scraper) and resumed)
+    if fields.get('Version') != '2.0' or not (permitted or game_sample):
+        if for_scraper:
+            raise ScraperActivityDenied('gameplay or launch reported' if action == 'rungame'
+                                        else 'native activity unrecognized')
         raise ValueError('Native menu sample missing, busy or unknown')
     frontends = []
     games = []
@@ -344,6 +354,8 @@ def snapshot(proc, state, frontend, extra_busy, *, allow_idle=False, for_launch=
             labels = [name, *(Path(os.fsdecode(word)).name for word in argv[:3])]
             if any(label in extra_busy or ACTIVITIES.search(label) for label in labels):
                 if not game_sample:
+                    if for_scraper:
+                        raise ScraperActivityDenied('native game, launch, scraper or update process detected')
                     raise ValueError('Native game, launch, scraper or update process detected')
                 if (argv[0] == b'/usr/bin/retroarch' and argv[-2:] == [os.fsencode(rom), b'']
                         and (entry / 'exe').readlink() == Path('/usr/bin/retroarch')):
@@ -352,15 +364,20 @@ def snapshot(proc, state, frontend, extra_busy, *, allow_idle=False, for_launch=
             if entry.exists():
                 raise ValueError('Native process sample incomplete') from None
     if len(frontends) != 1 or identity(state.stat(follow_symlinks=False)) != state_before:
+        if for_scraper:
+            raise ScraperActivityDenied('native frontend or activity sample changing or ambiguous')
         raise ValueError('Native frontend sample changed or is ambiguous')
     if game_sample:
         if len(games) != 1:
             raise ValueError('Native gameplay process is missing or ambiguous')
         return frontends[0], state_before, False, games[0]
+    if for_scraper:
+        return frontends[0], state_before, ('clip' if idle and clip else 'sleep' if idle
+                                            else 'resume' if resumed else 'menu')
     return frontends[0], state_before, bool(idle)
 
 
-def activity(*, allow_idle=False, for_launch=False):
+def activity(*, allow_idle=False, for_launch=False, for_scraper=False):
     proc, state = Path('/proc'), Path('/tmp/es_state.inf')
     config = json.loads(bounded(PRIVATE / 'activity.json', 8192))
     exe = Path(config['frontend'])
@@ -368,16 +385,23 @@ def activity(*, allow_idle=False, for_launch=False):
             or not config['busy_names'] or any(not isinstance(name, str) or not name
                                                for name in config['busy_names'])):
         raise ValueError('Missing reviewed native process roster')
-    first = snapshot(proc, state, exe, config['busy_names'], allow_idle=allow_idle, for_launch=for_launch)
+    first = snapshot(proc, state, exe, config['busy_names'], allow_idle=allow_idle, for_launch=for_launch,
+                     for_scraper=for_scraper)
     # A file predating this frontend generation cannot corroborate this menu.
     boot_time = next(int(line.split()[1]) for line in (proc / 'stat').read_text().splitlines()
                      if line.startswith('btime '))
     if first[1][3] / 1e9 < boot_time + int(first[0][1]) / os.sysconf('SC_CLK_TCK'):
         raise ValueError('Menu snapshot predates the current frontend')
-    if first != snapshot(proc, state, exe, config['busy_names'], allow_idle=allow_idle, for_launch=for_launch):
+    second = snapshot(proc, state, exe, config['busy_names'], allow_idle=allow_idle, for_launch=for_launch,
+                      for_scraper=for_scraper)
+    if first != second:
+        if for_scraper:
+            raise ScraperActivityDenied('native activity changing')
         raise ValueError('Native menu generation or selection changed during sampling')
     if len(first) == 4:
         raise GameInSession
+    if for_scraper:
+        return first  # Bind scraper work to the exact clip or menu generation.
     # A video clip may rotate while a release is staged. Its selection is
     # irrelevant to maintenance; still recheck frontend identity and busy processes.
     return (first[0], 'idle-media') if first[2] else first[:2]
@@ -549,20 +573,38 @@ def provider_bundle():
     return bundle
 
 
+class ProviderUnavailable(ValueError):
+    pass
+
+
 def call_provider(request):
     bundle = provider_bundle()
     service.require_mount(service.STATE)
     info = service.STATE.lstat()
     if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (0, 0, 0o755):
         raise ValueError('Unreviewed installed registry owner')
+    policy = json.loads(protected_provider_file(bundle / 'SHA256.json', 4096))['document_providers.py']
+    legacy = policy == LEGACY_PROVIDER_POLICY
+    changes = request.get('changes', {})
+    if legacy and (changes.get('adapter') == 'retrokit-metadata'
+                   or (request.get('id') == 'libretro-database'
+                       and changes.get('access_status') == 'api_metadata_only')):
+        raise ProviderUnavailable('The pinned provider helper needs a compatible policy for this source.')
     payload = {key: value for key, value in request.items() if key not in ('nonce', 'family')}
     raw = json.dumps(payload).encode()
     if len(raw) > PROVIDER_REQUEST_LIMIT:
         raise ValueError('Provider request exceeds helper limit')
-    result = subprocess.run(
-        ['/usr/bin/python3', '-IB', str(bundle / 'provider_registry_helper.py')],
-        input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        cwd='/', env=service.ENV, extra_groups=[], timeout=12, check=True).stdout
+    try:
+        result = subprocess.run(
+            ['/usr/bin/python3', '-IB', str(bundle / 'provider_registry_helper.py')],
+            input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            cwd='/', env=service.ENV, extra_groups=[], timeout=12, check=True).stdout
+    except subprocess.TimeoutExpired:
+        raise ProviderUnavailable('Provider registry timed out. Refresh sources before retrying.') from None
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 75:
+            raise ProviderUnavailable('Provider registry busy. Refresh sources before retrying.') from None
+        raise
     if len(result) > PROVIDER_RESULT_LIMIT:
         raise ValueError('Oversized provider result')
     view = json.loads(result, object_pairs_hook=unique_object)
@@ -579,6 +621,8 @@ def call_provider(request):
                                   changes=row['config']))
     elif view != {}:
         raise ValueError('Unexpected provider write result')
+    if legacy and request['operation'] == 'list':
+        view['legacyPolicy'] = True
     return view
 
 
@@ -637,7 +681,11 @@ def scraper_control(capability, action='list'):
         report = json.loads(bounded(SCRAPER_ROOT / 'files' / (capability + '-progress.json'), 8192))
     except (OSError, ValueError):
         pass
-    return {'automatic': config['automatic'], 'report': report if isinstance(report, dict) else {}}
+    if not isinstance(report, dict):
+        report = {}
+    if capability == 'cheat' and not (SCRAPER_ROOT / 'cheat-sources.json').exists():
+        report['index'] = 'Libretro source index missing'
+    return {'automatic': config['automatic'], 'report': report}
 
 
 class PasswordAccess:
@@ -791,7 +839,7 @@ class Controller:
             expires, selection, nonces, order = self.provider_offers.get(capability, (0, None, {}, []))
             if (time.monotonic() >= expires
                     or not secrets.compare_digest(nonces.get(action, ''), request['nonce'])):
-                raise ValueError('Provider authorization expired')
+                raise ProviderUnavailable('Source form expired or already used. Refresh sources before retrying.')
             self.provider_offers.pop(capability)
         with service.control_lock():
             self.enabled()
@@ -864,6 +912,11 @@ class Controller:
         return result
 
     def dispatch(self, request, scratch):
+        if isinstance(request, dict) and set(request) == {'scraperProgress'}:
+            capability = request['scraperProgress']
+            if capability not in PROVIDER_PATHS.values():
+                raise ValueError('Invalid scraper progress request')
+            return scraper_control(capability)
         if isinstance(request, dict) and request.get('family') == 'providers':
             return self.providers(request)
         if isinstance(request, dict) and set(request) == {'status'} and isinstance(request['status'], str):
@@ -1072,6 +1125,7 @@ def settings_shell(title, content, view=None, path=None):
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             '<meta name="theme-color" content="#14151d">'
             '<link rel="stylesheet" href="/style.css">'
+            + ('<script defer src="/app.js"></script>' if path in PROVIDER_PATHS else '') +
             f'<title>{title} | Arcade Companion</title></head><body class="settings-body">'
             f'<header class="settings-bar"><div>{brand}<div class="settings-bar-actions">'
             '<a class="secondary" href="/">Library</a>'
@@ -1219,6 +1273,60 @@ def movable_sources(rows):
     return [row['id'] for row in rows if row['id'] != 'screenscraper']
 
 
+def scraper_progress_html(scraper):
+    report = scraper.get('report', {})
+    def count(value):
+        return value if type(value) is int and 0 <= value <= 2**53 - 1 else None
+
+    def shown(value):
+        return '—' if value is None else f'{value:,}'
+
+    def label(value, limit=180):
+        if not isinstance(value, str) or not value:
+            return '—'
+        return value[:limit].encode('utf-8', errors='replace').decode('utf-8')
+
+    def stamp(value):
+        if type(value) is int and 0 <= value <= 4102444800:
+            return time.strftime('%Y-%m-%d %H:%M', time.localtime(value))
+        return '—'
+
+    checked, total = (count(report.get(key)) for key in ('checked', 'total'))
+    meter = ('<progress aria-label="Source eligible games checked"'
+             + (f' max="{total or 1}" value="{checked}"'
+                if total is not None and checked is not None and checked <= total else '')
+             + '></progress>')
+    automatic = scraper.get('automatic')
+    facts = [
+        ('Automatic', 'On' if automatic is True else 'Off' if automatic is False else '—'),
+        ('Status', label(report.get('state', 'Waiting for web worker'))),
+        ('Cabinet activity at last check', label(report.get('activity'))),
+        ('Library games', shown(count(report.get('library')))),
+        ('Source eligible', shown(total)),
+        ('Games checked', shown(checked)),
+        ('Current game', label(report.get('current'), 120)),
+        ('Current source', label(report.get('source'), 64)),
+        ('Verified download bytes this pass', shown(count(report.get('downloadedBytes')))),
+        ('Last successful download', stamp(report.get('lastSuccess'))),
+        ('Source index', label(report.get('index'))),
+    ]
+    outcomes = report.get('outcomes')
+    if isinstance(outcomes, dict) and 'downloadedBytes' in report:
+        facts.extend((item.capitalize(), shown(count(outcomes.get(item, 0))))
+                     for item in ('downloaded', 'native present', 'already acquired', 'no match', 'error', 'blocked'))
+    history = report.get('history')
+    events = []
+    if isinstance(history, list):
+        for event in reversed(history[-8:]):
+            if isinstance(event, dict):
+                events.append('<li>' + html.escape(' · '.join((
+                    stamp(event.get('time')), label(event.get('game'), 120),
+                    label(event.get('source'), 64), label(event.get('state'))))) + '</li>')
+    return ('<div data-progress-report>' + meter + settings_facts(facts)
+            + ('<h3>Recent outcomes</h3><ul>' + ''.join(events) + '</ul>' if events else '')
+            + '</div>')
+
+
 def provider_page(capability, view):
     escape = html.escape
     path = next(path for path, name in PROVIDER_PATHS.items() if name == capability)
@@ -1260,46 +1368,34 @@ def provider_page(capability, view):
                 + '</div>')
 
     scraper = view.get('scraper', {})
-    report = scraper.get('report', {})
     label = capability.title()
     automatic = scraper.get('automatic', True)
-    history = ''
-    if isinstance(report.get('history'), list):
-        for event in reversed(report['history'][-8:]):
-            if isinstance(event, dict) and type(event.get('time')) is int and 0 <= event['time'] <= 4102444800:
-                stamp = time.strftime('%Y-%m-%d %H:%M', time.localtime(event['time']))
-                history += f'<li>{stamp} · {escape(str(event.get("state", "")))}</li>'
-    outcomes = report.get('outcomes', {})
-    summary = ''
-    if isinstance(outcomes, dict):
-        summary = ''.join(f'<li>{escape(state)} · {count}</li>' for state, count in outcomes.items()
-                          if type(count) is int and count > 0)
 
     def changes_input(changes):
         return f'<input type="hidden" name="changes" value="{escape(json.dumps(changes))}">'
 
     libretro_url = 'https://github.com/libretro/libretro-database'
     retrokit_url = 'https://archive.org/details/retrokit-manuals'
-    scraper_panel = ''
+    scraper_actions = ''
     if all(action in nonces for action in SCRAPER_WRITES):
-        scraper_panel = (
-            f'<section class="settings-panel"><h2>{label} scraper</h2>'
-            + settings_facts([('Automatic', 'On' if automatic else 'Off'),
-                              ('Progress', str(report.get('state', 'Waiting for web worker'))),
-                              ('Games checked', f"{report.get('checked', 0)} / {report.get('total', 0)}")])
-            + '<div class="settings-actions">'
+        scraper_actions = (
+            '<div class="settings-actions">'
             + form('scraper-run', '', label=f'Run {label} Scraper')
             + form('scraper-auto-off' if automatic else 'scraper-auto-on', '',
                    label='Turn automatic off' if automatic else 'Turn automatic on')
-            + '</div>'
-            + ('<p><a href="https://archive.org/details/retrokit-manuals">RetroKit manual catalog</a>'
-               ' reports candidates from a pinned source index. Enable Internet Archive '
-               'below to look for eligible direct PDFs.</p>' if capability == 'manual' else
-               '<p>Libretro discovery uses a prepared source index. Downloads require an exact runtime '
-               'match, item rights and a fresh native inventory gap.</p>')
-            + (f'<details><summary>Pass results</summary><ul>{summary}</ul></details>' if summary else '')
-            + (f'<details><summary>Recent activity</summary><ul>{history}</ul></details>' if history else '')
-            + '</section>')
+            + '</div>')
+    scraper_panel = (
+        f'<section class="settings-panel"><h2>{label} scraper</h2>'
+        + f'<div data-scraper-progress="{path}/progress">'
+        + scraper_progress_html(scraper) + '</div>'
+        + '<p data-scraper-refresh role="status"></p>'
+        + scraper_actions
+        + ('<p><a href="https://archive.org/details/retrokit-manuals">RetroKit manual catalog</a>'
+           ' reports candidates from a pinned source index. Enable Internet Archive '
+           'below to look for eligible direct PDFs.</p>' if capability == 'manual' else
+           '<p>Libretro discovery uses a prepared source index. Downloads require an exact runtime '
+           'match, item rights and a fresh native inventory gap.</p>')
+        + '</section>')
     cards = []
     for row in rows:
         provider_id, config = row['id'], row['config']
@@ -1338,7 +1434,7 @@ def provider_page(capability, view):
                 f'{form("edit", config_inputs(config), provider_id, "Save changes")}'
                 + (form('disable', '', provider_id, 'Disable source') if config['enabled'] else
                    form('edit', changes_input(enable), provider_id, 'Enable source')
-                   if archive or metadata or libretro else '')
+                   if archive or metadata or (libretro and not view.get('legacyPolicy')) else '')
                 + '<details class="source-remove"><summary>Remove source</summary>'
                 + form('delete', '<label class="settings-check"><input type="checkbox" name="confirmed" '
                        'value="yes" required>Confirm removal</label>', provider_id, 'Remove source')
@@ -1362,7 +1458,7 @@ def provider_page(capability, view):
         add = ('<details class="settings-panel"><summary>Add source</summary>'
                '<p>New sources are saved disabled.</p>'
                + form('add', config_inputs(defaults), label='Add source') + '</details>')
-        if capability == 'manual' and not any(row['config']['url'] == retrokit_url
+        if capability == 'manual' and not view.get('legacyPolicy') and not any(row['config']['url'] == retrokit_url
                                               and row['config']['adapter'] == 'retrokit-metadata' for row in rows):
             changes = dict(name='RetroKit / ManualKit', url=retrokit_url, adapter='retrokit-metadata',
                            priority=100, enabled=True, access_status='api_metadata_only',
@@ -1373,7 +1469,11 @@ def provider_page(capability, view):
     return settings_page(path, (
         '<p class="settings-intro">Recalbox sources take priority. Supplemental content requires '
         'a verified gap in the native inventory and an approved source.</p>'
-        + settings_message(view.get('message', '')) + scraper_panel + table + add
+        + settings_message(view.get('message', ''))
+        + (settings_message('The pinned provider helper needs a compatible policy for '
+                            + ('Libretro metadata.' if capability == 'cheat' else 'RetroKit metadata.'))
+           if view.get('legacyPolicy') else '')
+        + scraper_panel + table + add
         + f'<a class="secondary" href="{path}">Refresh sources</a>'), view)
 
 
@@ -1457,8 +1557,10 @@ class OperatorHandler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(content)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
+        scripts = "script-src 'self'; connect-src 'self'; " if self.path in PROVIDER_PATHS else ''
         self.send_header('Content-Security-Policy',
-                         "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+                         "default-src 'none'; style-src 'self'; " + scripts
+                         + "form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         self.send_header('Referrer-Policy', 'same-origin')
         self.end_headers()
         self.wfile.write(content)
@@ -1500,9 +1602,17 @@ class OperatorHandler(BaseHTTPRequestHandler):
         if self.path == '/internal/scraper-activity' and self.exact_host():
             result = self.exchange({'scraper_activity': True})
             return self.respond(200, json.dumps(result).encode())
-        if (self.path not in ADMIN_PATHS or not self.exact_host()
+        if (self.path not in (*ADMIN_PATHS, *SCRAPER_PROGRESS) or not self.exact_host()
                 or self.headers.get_all('Origin') not in (None, [ORIGIN])):
             return self.reply(403, {'message': 'Settings request rejected.'})
+        if self.path in SCRAPER_PROGRESS:
+            view = self.exchange({'session': self.token(),
+                                  'request': {'scraperProgress': SCRAPER_PROGRESS[self.path]}})
+            if view == {'login_required': True}:
+                return self.respond(403)
+            if view.get('error'):
+                return self.respond(503)
+            return self.respond(200, scraper_progress_html(view).encode())
         capability = PROVIDER_PATHS.get(self.path)
         if capability:
             return self.relay(dict(family='providers', capability=capability, operation='list'))
@@ -1701,12 +1811,17 @@ def serve_request(channel, access, launch=None):
             raise ValueError('Oversized operator request')
         decoded = json.loads(request, object_pairs_hook=unique_object)
         if decoded == {'scraper_activity': True}:
-            result = {}
-            if launch is not None and time.monotonic() >= launch.next_request:
-                try:
-                    result['generation'] = activity()
-                except (OSError, ValueError, KeyError, StopIteration):
-                    pass
+            result = {'reason': 'activity unavailable'}
+            if launch is not None:
+                if time.monotonic() < launch.next_request:
+                    result['reason'] = 'cabinet launch settling'
+                else:
+                    try:
+                        result = {'generation': activity(allow_idle=True, for_scraper=True)}
+                    except ScraperActivityDenied as error:
+                        result['reason'] = str(error)
+                    except (OSError, ValueError, KeyError, TypeError, StopIteration):
+                        pass
             channel.send(json.dumps(result).encode())
             return True
         if isinstance(decoded, dict) and set(decoded) == {'launch'} and launch is not None:
@@ -1762,6 +1877,9 @@ def serve_request(channel, access, launch=None):
             raise ValueError('Wait for the cabinet launch request to settle.')
         if len(request) > (PROVIDER_REQUEST_LIMIT if provider else 1024):
             raise ValueError('Oversized operator request')
+        if isinstance(decoded, dict) and set(decoded) == {'scraperProgress'}:
+            channel.send(json.dumps(controller.dispatch(decoded, None)).encode())
+            return True
         service.require_update_storage()
         if provider:
             info = controller.dispatch(decoded, None)
@@ -1771,7 +1889,9 @@ def serve_request(channel, access, launch=None):
             with tempfile.TemporaryDirectory(prefix='settings-', dir=service.PERSISTENT_SCRATCH) as work:
                 info = controller.dispatch(decoded, Path(work))
     except Exception as error:
-        if not authenticated or provider:
+        if authenticated and isinstance(error, ProviderUnavailable):
+            info = {'error': True, 'message': str(error)}
+        elif not authenticated or provider:
             # Never emit authentication payloads, provider configuration or parser errors.
             info = {'error': True, 'message': 'Operation unavailable or rejected. Refresh Settings.'}
         else:

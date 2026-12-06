@@ -961,6 +961,8 @@ class Scrapers:
         self.next_request = 0
         self.provider_backoff = {}
         self.last_report = {}
+        self.report_after = {}
+        self.pending_reports = {}
         self.turn = 0
         self.witness = None
         self.quiet_since = 0
@@ -983,18 +985,31 @@ class Scrapers:
         except FileNotFoundError:
             return {'automatic': True, 'request': ''}
 
-    def progress(self, kind, state, cycle=None):
-        report = {'state': state, 'checked': 0, 'total': 0, 'history': []}
+    def progress(self, kind, state, cycle=None, *, force=False):
+        self.pending_reports[kind] = (state, cycle)
+        if not force and self.clock() < self.report_after.get(kind, 0):
+            return
+        report = {'state': state, 'library': len(self.view()[0].targets)}
         if cycle is not None:
             report.update(checked=cycle['position'], total=len(cycle['targets']), history=cycle['history'],
-                          outcomes=cycle['outcomes'], completedRequest=cycle['completed'])
-        encoded = json.dumps(report, ensure_ascii=False)
-        if self.last_report.get(kind) == encoded:
-            return
-        temporary = self.data / (kind + '-progress.tmp')
-        temporary.write_text(encoded)
-        temporary.replace(self.data / (kind + '-progress.json'))
-        self.last_report[kind] = encoded
+                          outcomes=cycle['outcomes'], completedRequest=cycle['completed'],
+                          downloadedBytes=cycle['bytes'], lastSuccess=cycle['lastSuccess'],
+                          current=cycle['current'], source=cycle['source'], activity=cycle['activity'],
+                          index=cycle['indexStatus'])
+        encoded = json.dumps(report)
+        while len(encoded.encode()) > 8192 and report.get('history'):
+            report['history'] = report['history'][1:]
+            encoded = json.dumps(report)
+        self.report_after[kind] = self.clock() + 5
+        if self.last_report.get(kind) != encoded:
+            temporary = self.data / (kind + '-progress.tmp')
+            try:
+                temporary.write_text(encoded)
+                temporary.replace(self.data / (kind + '-progress.json'))
+            except OSError:
+                return  # A report is advisory. Retry it without interrupting work.
+            self.last_report[kind] = encoded
+        self.pending_reports.pop(kind, None)
 
     def run(self):
         # Lower priority for this Linux thread only. Web requests retain normal priority.
@@ -1013,13 +1028,15 @@ class Scrapers:
     def guard(self):
         if self.stop.is_set():
             raise Pause('stopped')
-        witness = self.activity()
+        sample = self.activity()
+        witness = sample.get('generation') if isinstance(sample, dict) else sample
         now = self.clock()
         if witness is None or self.witness is None or witness != self.witness[0] or now - self.witness[1] > 2:
             self.quiet_since = now
         self.witness = (witness, now) if witness else None
         if witness is None:
-            raise Pause('cabinet busy or activity unavailable')
+            reason = sample.get('reason') if isinstance(sample, dict) else None
+            raise Pause(reason or 'cabinet busy or activity unavailable')
         if now - self.quiet_since < self.quiet_seconds:
             raise Pause('waiting for quiet cabinet')
         if self.storage is not None:
@@ -1052,11 +1069,13 @@ class Scrapers:
         catalog = self.view()[0]
         history = previous['history'] if previous else []
         completed = previous['completed'] if previous else ''
+        last_success = previous['lastSuccess'] if previous else None
         if previous is None:
             try:
                 saved = read_json(self.data / (kind + '-progress.json'), 8192)
                 history = saved.get('history', [])[-8:]
                 completed = saved.get('completedRequest', '')
+                last_success = saved.get('lastSuccess')
             except (OSError, ValueError, AttributeError):
                 pass
         # Include objects introduced by the live gamelist before the saved catalog is refreshed.
@@ -1096,9 +1115,9 @@ class Scrapers:
                         index[target] = selected
                     else:
                         member = matches[0]['member'] if len(matches) == 1 else f'{len(matches)} members'
-                        discovery[target] = state + ' · ' + edition[:80] + ' · ' + member[:90]
+                        discovery[target] = (state + ' · ' + edition[:80] + ' · ' + member[:90], eligible[0]['id'])
                 elif row:
-                    discovery[target] = 'No exact Libretro metadata match · ' + edition[:120]
+                    discovery[target] = ('No exact Libretro metadata match · ' + edition[:120], eligible[0]['id'])
         if discovery or index:
             state = 'queued'
         elif providers and not index:
@@ -1106,11 +1125,25 @@ class Scrapers:
                      else 'waiting for licensed source and exact runtime evidence')
         targets = [(existing.get(target) or opaque_id(self.key, target[1]), target)
                    for target in sorted(index.keys() | discovery.keys())]
+        if state == 'invalid approved source index':
+            index_status = 'Invalid approved source data'
+        elif stamp[0] is None and kind == 'cheat':
+            index_status = 'Libretro source index missing'
+        elif stamp[0] is None:
+            index_status = 'No prepared manual index. Internet Archive can search directly.'
+        elif kind == 'cheat' and not members:
+            index_status = 'No Libretro members in prepared index'
+        else:
+            index_status = 'Prepared source index loaded'
+        if kind == 'manual' and any(p.get('adapter') == 'retrokit-metadata' for p in providers or ()):
+            if stamp[-1] is None:
+                index_status += ' RetroKit source index missing.'
         cycle = {'catalog': catalog, 'targets': targets, 'index': index, 'position': 0,
                  'request': control['request'], 'completed': completed, 'discovery': discovery,
                  'manual': control['request'] != completed, 'sourceStamp': stamp,
                  'next': self.clock() + CYCLE_SECONDS, 'history': history, 'state': state, 'outcomes': {},
-                 'retrokit': None}
+                 'retrokit': None, 'indexStatus': index_status, 'current': '', 'source': '',
+                 'activity': '', 'bytes': 0, 'lastSuccess': last_success}
         if not targets:
             cycle['completed'] = control['request']
         self.cycles[kind] = cycle
@@ -1134,14 +1167,15 @@ class Scrapers:
     def tick(self):
         if not self.data.is_dir():
             return
+        for kind, (state, cycle) in list(self.pending_reports.items()):
+            self.progress(kind, state, cycle)
         for offset in range(len(KINDS)):
             kind = KINDS[(self.turn + offset) % len(KINDS)]
             control = self.control(kind)
             cycle = self.cycles.get(kind)
             changed = control['request'] != (cycle['request'] if cycle else '')
             if cycle is None and not control['automatic'] and changed:
-                self.start_cycle(kind, control, None)
-                cycle = self.cycles[kind]
+                cycle = self.start_cycle(kind, control, None)
                 changed = False
             if not changed and not control['automatic'] and not (cycle and cycle['manual']):
                 if cycle is None or cycle['state'] != 'automatic off':
@@ -1162,8 +1196,16 @@ class Scrapers:
             self.turn = (KINDS.index(kind) + 1) % len(KINDS)
             game, target = cycle['targets'][cycle['position']]
             row = cycle['index'].get(target)
+            detail = getattr(cycle['catalog'], 'games', {}).get(game, {})
+            title = (detail.get('title') if isinstance(detail, dict) else None) or Path(target[1]).stem
+            cycle.update(current=str(title).encode('utf-8', errors='replace').decode('utf-8')[:120], source='', activity='')
             try:
                 witness = self.guard()
+                mode = (witness[2] if isinstance(witness, (tuple, list)) and len(witness) == 3
+                        and isinstance(witness[2], str) else '')
+                cycle['activity'] = {'clip': 'Video screensaver', 'sleep': 'Sleep',
+                                     'resume': 'Resumed menu', 'menu': 'Menu'}.get(mode, '')
+                self.progress(kind, 'Checking native content', cycle)
                 start = self.clock()
                 view = self.view()
                 source_stamp = cycle['sourceStamp']
@@ -1171,6 +1213,8 @@ class Scrapers:
 
                 def check(force=False):
                     nonlocal last
+                    if kind in self.pending_reports:
+                        self.progress(kind, *self.pending_reports[kind])
                     if self.stop.is_set() or self.view() is not view or self.clock() - start >= 120:
                         raise Pause('work interrupted')
                     if force or self.clock() - last >= 0.20:
@@ -1187,28 +1231,52 @@ class Scrapers:
                     if kind == 'manual':
                         result = self.discover_manual(game, target, cycle, check)
                     else:
-                        result = cycle['discovery'][target]
+                        result, cycle['source'] = cycle['discovery'][target]
                         check(True)
                 else:
                     result = self.process(kind, game, target, row, cycle['catalog'], check, source_stamp)
             except Pause as error:
-                cycle['state'] = str(error)
+                cycle.update(state=str(error), activity='')
                 self.progress(kind, str(error), cycle)
                 return
             except (OSError, ValueError, KeyError, sqlite3.Error):
                 result = 'unavailable'
             cycle['position'] += 1
             outcome = result.split(' · ', 2)[0] if row is None else result
-            cycle['outcomes'][outcome] = cycle['outcomes'].get(outcome, 0) + 1
+            category = self.outcome_category(outcome)
+            cycle['outcomes'][category] = cycle['outcomes'].get(category, 0) + 1
+            event = {'state': result[:180], 'game': cycle['current'], 'source': cycle['source'],
+                     'time': int(self.now())}
             if cycle['position'] == len(cycle['targets']):
                 cycle['manual'] = False
                 cycle['completed'] = control['request']
                 cycle['next'] = self.clock() + CYCLE_SECONDS
                 result = 'pass complete · ' + result
             cycle['state'] = result
-            cycle['history'] = [*cycle['history'][-7:], {'state': result, 'time': int(self.now())}]
-            self.progress(kind, result, cycle)
+            cycle['history'] = [*cycle['history'][-7:], event]
+            cycle.update(current='', source='')
+            self.progress(kind, result, cycle, force=cycle['position'] == len(cycle['targets']))
             return
+
+    @staticmethod
+    def outcome_category(outcome):
+        if outcome == 'stored':
+            return 'downloaded'
+        if outcome in ('native-reference', 'reused-native'):
+            return 'native present'
+        if outcome == 'existing supplemental file':
+            return 'already acquired'
+        if outcome.lower().startswith('no exact '):
+            return 'no match'
+        if outcome in ('unavailable', 'retry scheduled', 'RetroKit metadata unavailable', 'Archive request failed'):
+            return 'error'
+        return 'blocked'
+
+    def report_source(self, kind, provider):
+        cycle = self.cycles.get(kind)
+        if cycle is not None:
+            cycle['source'] = str(provider)[:64]
+            self.progress(kind, 'Checking source', cycle)
 
     def request_slot(self, check, interval):
         while self.clock() < self.next_request:
@@ -1278,6 +1346,8 @@ class Scrapers:
         if native != 'missing':
             return native
         edition, providers, retrokit, title = cycle['discovery'][target]
+        if retrokit:
+            self.report_source('manual', retrokit[0]['id'])
         if retrokit and cycle['retrokit'] is None:
             try:
                 cycle['retrokit'] = self.retrokit_sources(check)
@@ -1291,7 +1361,11 @@ class Scrapers:
         path = Path(target[1])
         stamps = self.identity_stamps((target[1],))
         digest = self.file_hash(path, check)
+        saw_exact = False
+        search_limited = False
+        source_error = False
         for provider in providers:
+            self.report_source('manual', provider['id'])
             interval = max(REQUEST_INTERVAL, 60 / (provider['rate_limit'] or 12))
             request = build_request(dict(provider, capability='manual', enabled=True,
                                          access_status='api_metadata_only'), edition, target[0])
@@ -1299,9 +1373,11 @@ class Scrapers:
                 search = parse_response(self.metadata(request, check, interval),
                                         provider_id=provider['id'], game_id=game)
                 if search['start'] or search['total'] > MAX_RESULTS:
+                    search_limited = True
                     continue
                 hits = [hit for hit in search['candidates']
                         if hit['title'] in (edition + ' Manual', edition + ' - Manual')]
+                saw_exact |= bool(hits)
                 if len(hits) > 4:
                     return 'ambiguous Archive results'
                 items = []
@@ -1317,6 +1393,7 @@ class Scrapers:
                 if error.code in (429, 503):
                     self.provider_backoff['manual'] = self.now() + 900
                     return 'retry scheduled'
+                source_error = True
                 continue
             if len(items) == 1:
                 if self.identity_stamps((target[1],)) != stamps:
@@ -1325,7 +1402,13 @@ class Scrapers:
                            items=[(items[0], interval)])
                 return self.process('manual', game, target, row, catalog, check, source_stamp,
                                     automatic_source=True)
-        return candidate or 'no exact openly licensed manual'
+        if source_error:
+            return 'Archive request failed'
+        if search_limited:
+            return 'Archive results exceeded review limit'
+        if saw_exact:
+            return 'Archive candidate · rights, identity or file unresolved'
+        return candidate or 'no exact Archive metadata match'
 
     def file_hash(self, path, check):
         with regular_file(path) as (stream, stamp):
@@ -1415,8 +1498,11 @@ class Scrapers:
             return native == 'missing'
 
         for item, interval in row['items']:
+            if not automatic_source:
+                self.report_source(kind, provider_id(kind, item))
             try:
-                digest, size, stamp, public = self.retrieve(kind, row, item, check, still_missing, interval)
+                digest, size, stamp, public, downloaded = self.retrieve(
+                    kind, row, item, check, still_missing, interval)
             except HTTPError as error:
                 error.close()
                 if error.code == 429 or error.code == 503 and error.headers.get('Retry-After'):
@@ -1433,6 +1519,11 @@ class Scrapers:
             self.record(kind, game, target, 'stored', approval, digest, size, public,
                         {'payload': stamp, 'identity': stamps, 'source': source_stamp[0], 'native': witness,
                          **({'policy': MANUAL_POLICY} if automatic_source else {})})
+            if not downloaded:
+                return 'existing supplemental file'
+            if (cycle := self.cycles.get(kind)) is not None:
+                cycle['bytes'] += size
+                cycle['lastSuccess'] = int(self.now())
             return 'stored'
         retry = min(8, old_retries + 1)
         self.record(kind, game, target, 'retry scheduled', approval,
@@ -1457,8 +1548,9 @@ class Scrapers:
             stage.unlink(missing_ok=True)
         source = path
         staging = False
+        downloaded = path is None or not path.exists()
         try:
-            if path is None or not path.exists():
+            if downloaded:
                 check(True)
                 if self.storage is None:
                     self.local_budget(size, check)
@@ -1546,7 +1638,7 @@ class Scrapers:
             if self.storage is not None:
                 self.storage.verify()
             with regular_file(path) as (_, stamp):
-                return digest, size, stamp, public
+                return digest, size, stamp, public, downloaded
         finally:
             if self.storage is None:
                 stage.unlink(missing_ok=True)

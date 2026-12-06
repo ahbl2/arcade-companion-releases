@@ -14,8 +14,8 @@
   },
   "files": {
     "deployment/APPLICATION_RELEASE_NOTES.txt": {
-      "sha256": "48759442b3ca1f67cdb8c2af094585fcf69217dc1403b42b9a159b7fc45a1082",
-      "size": 656
+      "sha256": "afeb0206247d0012b275fe4d6d1125482ee89c73f6595dfeb6a726e8fea9adc3",
+      "size": 809
     },
     "deployment/PI_STATE_ACCEPTANCE.md": {
       "sha256": "9c69f35689da9b44936a10ecb2b35596c6d5c0e2fb38dc6b9dfbd91b31619159",
@@ -170,8 +170,8 @@
       "size": 4165
     },
     "web/app.py": {
-      "sha256": "abd284e200f886e14551ce243a3abd182c90e1265d3dff9df5bc83b80ac37347",
-      "size": 51705
+      "sha256": "a10c35d6c85c739bcf162fb67c9bc781c6052ad10dd1516037c1170a0f7aec21",
+      "size": 51984
     },
     "web/archive_discovery.py": {
       "sha256": "29307714eee01c740935e85bbed5124f499c704858f9292b40779e482c3b987e",
@@ -298,20 +298,20 @@
       "size": 13831
     },
     "web/static/app.js": {
-      "sha256": "f97340b8395a463403eeab5387793cd6ed26e541468dae44caaae9375ee7a9f1",
-      "size": 48320
+      "sha256": "830de8afa13d69974a6255d3a551a25e5b88c713626b97ca635f813fd3f68cb5",
+      "size": 50044
     },
     "web/static/index.html": {
       "sha256": "3ef0b1ce9cdad261dcd5223a31a8d3f0b2a12bab18aac3cf098f0c58243c2c6b",
       "size": 1531
     },
     "web/static/style.css": {
-      "sha256": "ca0d1e0244eafccbadab77723e2ec8ff32cf08423debe08612e9873d273d5dff",
-      "size": 21160
+      "sha256": "52e03aa9b54fab51cb2134aa9ad2f34d32ea15fd31f75c0795e80ebfc4b74f94",
+      "size": 21379
     },
     "web/supplemental_maintenance.py": {
-      "sha256": "821debdb3864ef04e6eb18a6becf311512689680c2205bdb285f019cf16128d9",
-      "size": 77738
+      "sha256": "b7e37882ce1b1dacc5c43f753a1667fa552194c2fe6ed809a467a41d8177a088",
+      "size": 82795
     }
   },
   "license_notices": [
@@ -324,6 +324,6 @@
   "project_license_assertion": null,
   "schema": "arcade-unified-source-bundle-v1",
   "service_paths_configured": false,
-  "source_revision": "bd3719e4ee91f568abd0bf987324723e6536501e",
+  "source_revision": "f2bc1c750f64f9c789d24c556a8230d15c1a00fc",
   "working_tree_state": "clean"
 }
